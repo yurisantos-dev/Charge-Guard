@@ -1,0 +1,45 @@
+#!/bin/sh
+# Regressão do restore: usa o cache do mesmo boot e não captura o valor
+# atual (que pode ser um limite nosso) como se fosse o padrão do sistema.
+. "$(dirname "$0")/lib.sh"
+
+make_data
+make_sysfs
+write_nodes
+cgctl() { CG_MODDIR=$CG_ROOT CG_DATA=$D CG_PS=$PS CG_QCOM=$S/qcom "$SH" "$CG_ROOT/bin/cgctl" "$@"; }
+
+BID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+printf '%s|%s|3000000\n' "$BID" "$PS/battery/constant_charge_current_max" > "$D/state/cur_default"
+echo 1000000 > "$PS/battery/constant_charge_current_max"
+CG_MODDIR=$CG_ROOT CG_DATA=$D CG_PS=$PS CG_QCOM=$S/qcom \
+  "$SH" "$CG_ROOT/bin/cgctl" restore --quiet
+assert_file_eq "$PS/battery/constant_charge_current_max" 3000000 "restore usa o cache do mesmo boot"
+
+rm -f "$D/state/cur_default"
+echo 1234567 > "$PS/battery/constant_charge_current_max"
+CG_MODDIR=$CG_ROOT CG_DATA=$D CG_PS=$PS CG_QCOM=$S/qcom \
+  "$SH" "$CG_ROOT/bin/cgctl" restore --quiet
+assert_file_eq "$PS/battery/constant_charge_current_max" 1234567 "restore sem cache não captura o valor atual"
+
+# agenda: não deixar salvar a remoção de um perfil que ela usa
+write_profiles 'a|80|60|0|0|0|0' 'b|90|80|0|0|0|0'
+write_schedule '00:00|a'
+B64=$(printf '%s\n' 'b|90|80|0|0|0|0' | base64 | tr -d '\n')
+if cgctl save-b64 profiles "$B64" > "$D/save.out" 2>&1; then
+  not_ok "salvar perfil usado pela agenda é bloqueado"
+else
+  ok "salvar perfil usado pela agenda é bloqueado"
+fi
+assert_file_has "$D/profiles.conf" "a|80" "perfil a preservado"
+
+# restore limpa a pausa manual (hold)
+echo 0 > "$D/state/hold"
+cgctl restore --quiet
+if [ -f "$D/state/hold" ]; then not_ok "restore limpa hold"; else ok "restore limpa hold"; fi
+
+# force/set com valores inválidos
+if cgctl force '.*' >/dev/null 2>&1; then not_ok "force rejeita nome inválido"; else ok "force rejeita nome inválido"; fi
+if cgctl set TEMP_MULT abc >/dev/null 2>&1; then not_ok "set rejeita valor não numérico"; else ok "set rejeita valor não numérico"; fi
+if cgctl set LOG_LEVEL FOO >/dev/null 2>&1; then not_ok "set rejeita LOG_LEVEL inválido"; else ok "set rejeita LOG_LEVEL inválido"; fi
+
+summary

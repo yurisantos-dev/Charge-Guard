@@ -1,0 +1,645 @@
+#!/system/bin/sh
+# ChargeGuard — daemon de controle de carga
+CG_MODDIR=${CG_MODDIR:-/data/adb/modules/chargeguard}
+. "$CG_MODDIR/lib/cg-common.sh"
+
+cg_mkdirs
+cg_load_conf
+
+if cg_pid_alive "$CG_STATE/cgd.pid" cgd && [ "$_pp" != "$$" ]; then
+  echo "cgd já está em execução (pid $_pp)"; exit 0
+fi
+echo $$ > "$CG_STATE/cgd.pid"
+rm -f "$CG_STATE/stopped"   # iniciar o daemon é uma intenção explícita de rodar
+cg_oom $$
+
+# pausa sobrevive a um reinício do daemon dentro do mesmo boot (não desfaz o que já estava aplicado)
+_cg_boot=$(rd /proc/sys/kernel/random/boot_id)
+_cg_prev_paused=0; _cg_prev_reason=
+if [ -f "$CG_STATE/status.kv" ] && [ -n "$_cg_boot" ] && [ "$_cg_boot" = "$(rd "$CG_STATE/boot_id")" ]; then
+  _cg_prev_paused=$( ( . "$CG_STATE/status.kv" ) >/dev/null 2>&1; num "$PAUSED" )
+  _cg_prev_reason=$( ( . "$CG_STATE/status.kv" ) >/dev/null 2>&1; printf '%s' "$REASON" )
+fi
+printf '%s\n' "$_cg_boot" > "$CG_STATE/boot_id"
+
+# ---------------- estado interno ----------------
+PAUSED=0 PAUSED_CAP=0 THERMAL=0 COOLING=0 MANUAL_HOLD=0
+LIM_APPLIED=-1 PWR_LIM=0 SETTLE=0 DOWN_STREAK=0 LOOP_OFF=0
+CUR_PROFILE= ACTIVE= SRC=schedule OVR_UNTIL=0 LAST_WATTS=0
+UNPLUG=0 UNPLUG_DONE=0 TICK=0 LAST_STATS=0 HELD=0
+ACC_WARNED=0 NOSW_WARNED=0 NOSCHED_WARNED=0 NOPROF_WARNED=0
+CAP=0 T10=0 STAT= PLUG=0 CUR_MA=0 VOLT_MV=0 MW=0 MODE=nenhum REASON=
+STATE_TXT=iniciando SCHED_NEXT_TIME= SCHED_NEXT_PROFILE= ACC_RUN=0 WD_OK=0
+CUR_DEFAULT= CUR_WARNED=0
+STATUS_INTERVAL=10
+CAP_OK=1 TEMP_OK=1 STAT_OK=1 CAP_LAST=0 T_LAST=0 TEMP_BAD=0 TEMP_WARNED=0 TEMP_FAIL_LOGGED=0
+SENSOR_FAIL=0 PAUSE_SINCE=0 COOL_WARNED=0 MA_WARNED=0 PLUG_WARNED=0
+HARD_CLAMPED=0 HARD_LOGGED= HARD_THERMAL=0
+SW_EFFECT=1 CUR_EFFECT=1 NO_PRESENT_WARNED=0
+PREV_PLUG=0 LAST_NOW=0 SESSION_MWH=0 LAST_HIST=0
+READY_STATE=off READY_ACTIVE=0 READY_HOLD=0 READY_START= READY_AT= READY_MIN=0 READY_TARGET=0
+NATIVE_CAP=0 TH_APPLIED= TH_APPLIED_PATH=
+DAY_DATE= DAY_MWH=0 DAY_CHARGE_S=0 DAY_PAUSE_S=0 DAY_FULL_S=0 DAY_MAXT=0 DAY_SAMPLES=0 LAST_DAILY=0
+NEXT_TS=0 LAST_EVENT= LAST_EVENT_REASON= LAST_EVENT_TS=0 PAUSE_REASON= LAST_PAUSED=0
+CHG_TYPE= CHG_VNOW=0 CHG_IMAX=0 CHG_PMAX=0
+TTF_S=0 TTF_SRC=
+HEALTH_PCT=0 HEALTH_FULL_MAH=0 HEALTH_DESIGN_MAH=0 HEALTH_CYCLES=0
+P_NAME= P_PAUSE=101 P_RESUME=0 P_MA=0 P_WATTS=0 P_COOL=0 P_MAXT=0 P_COOL_MA=0
+
+cleanup() {
+  log INFO "encerrando (pid $$)"
+  if [ "${RESTORE_ON_EXIT:-1}" = 1 ]; then
+    if [ $HELD -eq 1 ]; then
+      _rf=0
+      [ -n "$SW_PATH" ] && { sw_write on || _rf=1; }
+      [ -n "$CUR_PATH" ] && [ -n "$CUR_DEFAULT" ] && { cur_restore --cached-only || _rf=1; }
+      [ -n "$CUR_PATH" ] && [ "$LIM_APPLIED" -gt 0 ] && [ -z "$CUR_DEFAULT" ] && _rf=1
+      if [ $_rf -eq 0 ]; then
+        log INFO "carga normal restaurada"
+      else
+        log ERR "restauração parcial — confira os nós"
+      fi
+    fi
+    if [ -n "$TH_PATH" ] && [ -n "$TH_APPLIED" ]; then
+      th_restore || log ERR "falha ao restaurar o limite nativo ($TH_PATH)"
+    fi
+  fi
+  rm -f "$CG_STATE/cgd.pid"
+}
+trap 'exit 0' TERM INT HUP
+trap ':' USR1
+trap cleanup EXIT
+
+sleep_tick() { sleep "$1" & _sp=$!; wait $_sp 2>/dev/null; kill $_sp 2>/dev/null; return 0; }
+
+write_status() {
+  _sw=0; [ -n "$SW_PATH" ] && [ -w "$SW_PATH" ] && _sw=1
+  _cu=0; [ -n "$CUR_PATH" ] && [ -w "$CUR_PATH" ] && _cu=1
+  _lm=$LIM_APPLIED; [ "$_lm" -lt 0 ] && _lm=0
+  _nowts=$(cg_now)
+  _j_state=$(json_esc "$STATE_TXT")
+  _j_reason=$(json_esc "$REASON")
+  _j_prof=$(json_esc "$ACTIVE")
+  _j_src=$(json_esc "$SRC")
+  _j_stat=$(json_esc "$STAT")
+  _j_mode=$(json_esc "$MODE")
+  _j_nt=$(json_esc "$SCHED_NEXT_TIME")
+  _j_np=$(json_esc "$SCHED_NEXT_PROFILE")
+  _j_le=$(json_esc "$LAST_EVENT")
+  _j_ler=$(json_esc "$LAST_EVENT_REASON")
+  _j_ct=$(json_esc "$CHG_TYPE")
+  _j_tsrc=$(json_esc "$TTF_SRC")
+  printf '{"ts":%s,"version":"%s","state":"%s","reason":"%s","profile":"%s","source":"%s","override_until":%s,"cap":%s,"temp":%s,"status":"%s","plugged":%s,"ma":%s,"mv":%s,"mw":%s,"limit_ma":%s,"limit_mode":"%s","target_w":%s,"pause_at":%s,"resume_at":%s,"sw_ok":%s,"cur_ok":%s,"next_time":"%s","next_profile":"%s","acc":%s,"paused":%s,"cooling":%s,"thermal":%s,"hold":%s,"wd":%s,"pid":%s,"temp_ok":%s,"cap_ok":%s,"status_ok":%s,"interval":%s,"p_ma":%s,"sw_effect":%s,"cur_effect":%s,"session_mwh":%s,"ready_state":"%s","ready_at":"%s","ready_start":"%s","ready_target":%s,"native_cap":%s,"next_ts":%s,"last_event":"%s","last_event_reason":"%s","last_event_ts":%s,"chg_type":"%s","chg_vnow":%s,"chg_imax":%s,"chg_pmax":%s,"ttf_s":%s,"ttf_src":"%s","health_pct":%s,"health_full_mah":%s,"health_design_mah":%s,"health_cycles":%s}\n' \
+    "$_nowts" "$CG_VERSION" "$_j_state" "$_j_reason" "$_j_prof" "$_j_src" "$OVR_UNTIL" "$CAP" "$T10" "$_j_stat" "$PLUG" "$CUR_MA" "$VOLT_MV" "$MW" "$_lm" "$_j_mode" "$P_WATTS" "$P_PAUSE" "$P_RESUME" "$_sw" "$_cu" "$_j_nt" "$_j_np" "$ACC_RUN" "$PAUSED" "$COOLING" "$THERMAL" "$MANUAL_HOLD" "$WD_OK" "$$" "$TEMP_OK" "$CAP_OK" "$STAT_OK" "$STATUS_INTERVAL" "$P_MA" "$SW_EFFECT" "$CUR_EFFECT" "$SESSION_MWH" "$READY_STATE" "$READY_AT" "$READY_START" "$READY_TARGET" "$NATIVE_CAP" "$NEXT_TS" "$_j_le" "$_j_ler" "$LAST_EVENT_TS" "$_j_ct" "$CHG_VNOW" "$CHG_IMAX" "$CHG_PMAX" "$TTF_S" "$_j_tsrc" "$HEALTH_PCT" "$HEALTH_FULL_MAH" "$HEALTH_DESIGN_MAH" "$HEALTH_CYCLES" \
+    > "$CG_STATE/status.json.tmp" && mv -f "$CG_STATE/status.json.tmp" "$CG_STATE/status.json"
+  printf 'TS=%s\nSTATE="%s"\nREASON="%s"\nPROFILE="%s"\nSOURCE="%s"\nOVR_UNTIL=%s\nCAP=%s\nT10=%s\nBSTATUS="%s"\nPLUGGED=%s\nMA=%s\nMV=%s\nMW=%s\nLIMIT_MA=%s\nLIMIT_MODE="%s"\nTARGET_W=%s\nPAUSE_AT=%s\nRESUME_AT=%s\nSW_OK=%s\nCUR_OK=%s\nNEXT_TIME="%s"\nNEXT_PROFILE="%s"\nACC=%s\nPAUSED=%s\nCOOLING=%s\nTHERMAL=%s\nHOLD=%s\nWD=%s\nPID=%s\nP_COOL=%s\nP_MAXT=%s\nP_MA=%s\nTEMP_OK=%s\nCAP_OK=%s\nSTATUS_OK=%s\nINTERVAL=%s\nSW_EFFECT=%s\nCUR_EFFECT=%s\nSESSION_MWH=%s\nREADY_STATE="%s"\nREADY_AT="%s"\nREADY_START="%s"\nREADY_TARGET=%s\nNATIVE_CAP=%s\nNEXT_TS=%s\nLAST_EVENT="%s"\nLAST_EVENT_REASON="%s"\nLAST_EVENT_TS=%s\nCHG_TYPE="%s"\nCHG_VNOW=%s\nCHG_IMAX=%s\nCHG_PMAX=%s\nTTF_S=%s\nTTF_SRC="%s"\nHEALTH_PCT=%s\nHEALTH_FULL_MAH=%s\nHEALTH_DESIGN_MAH=%s\nHEALTH_CYCLES=%s\n' \
+    "$_nowts" "$_j_state" "$_j_reason" "$_j_prof" "$_j_src" "$OVR_UNTIL" "$CAP" "$T10" "$_j_stat" "$PLUG" "$CUR_MA" "$VOLT_MV" "$MW" "$_lm" "$_j_mode" "$P_WATTS" "$P_PAUSE" "$P_RESUME" "$_sw" "$_cu" "$_j_nt" "$_j_np" "$ACC_RUN" "$PAUSED" "$COOLING" "$THERMAL" "$MANUAL_HOLD" "$WD_OK" "$$" "$P_COOL" "$P_MAXT" "$P_MA" "$TEMP_OK" "$CAP_OK" "$STAT_OK" "$STATUS_INTERVAL" "$SW_EFFECT" "$CUR_EFFECT" "$SESSION_MWH" "$READY_STATE" "$READY_AT" "$READY_START" "$READY_TARGET" "$NATIVE_CAP" "$NEXT_TS" "$_j_le" "$_j_ler" "$LAST_EVENT_TS" "$_j_ct" "$CHG_VNOW" "$CHG_IMAX" "$CHG_PMAX" "$TTF_S" "$_j_tsrc" "$HEALTH_PCT" "$HEALTH_FULL_MAH" "$HEALTH_DESIGN_MAH" "$HEALTH_CYCLES" \
+    > "$CG_STATE/status.kv.tmp" && mv -f "$CG_STATE/status.kv.tmp" "$CG_STATE/status.kv"
+  if [ "$HISTORY_SEC" -gt 0 ] && [ $(( $(cg_now) - LAST_HIST )) -ge "$HISTORY_SEC" ]; then
+    LAST_HIST=$(cg_now)
+    _hf=$CG_STATE/history.csv
+    [ -f "$_hf" ] || echo "ts,cap,temp,mw,ma,mv,limit,state,profile" > "$_hf"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$_nowts" "$CAP" "$T10" "$MW" "$CUR_MA" "$VOLT_MV" "$_lm" "$STATE_TXT" "$ACTIVE" >> "$_hf"
+    _hsz=$(wc -c < "$_hf" 2>/dev/null); _hsz=${_hsz:-0}
+    [ "$_hsz" -gt $(( HISTORY_MAX_KB * 1024 )) ] && mv -f "$_hf" "$_hf.1"
+  fi
+}
+
+fmt_temp() { echo "$(( $1 / 10 )).$(( ($1 % 10 + 10) % 10 ))"; }
+fmt_w()    { echo "$(( $1 / 1000 )).$(( ($1 % 1000) / 100 ))"; }
+
+daily_load_today() {
+  DAY_DATE=$(date +%Y-%m-%d)
+  DAY_MWH=0; DAY_CHARGE_S=0; DAY_PAUSE_S=0; DAY_FULL_S=0; DAY_MAXT=0; DAY_SAMPLES=0
+  [ -f "$CG_STATE/daily.csv" ] || return 0
+  while IFS=, read -r _dd _dm _dc _dp _df _dt _ds; do
+    [ "$_dd" = "$DAY_DATE" ] || continue
+    DAY_MWH=$(num "$_dm"); DAY_CHARGE_S=$(num "$_dc"); DAY_PAUSE_S=$(num "$_dp")
+    DAY_FULL_S=$(num "$_df"); DAY_MAXT=$(num "$_dt"); DAY_SAMPLES=$(num "$_ds")
+    break
+  done < "$CG_STATE/daily.csv"
+}
+daily_write() {
+  [ -n "$DAY_DATE" ] || return 0
+  _df=$CG_STATE/daily.csv
+  [ -f "$_df" ] || echo "date,mwh,charge_s,pause_s,full_s,max_t,samples" > "$_df"
+  grep -v "^$DAY_DATE," "$_df" > "$_df.tmp" 2>/dev/null
+  printf '%s,%s,%s,%s,%s,%s,%s\n' "$DAY_DATE" "$DAY_MWH" "$DAY_CHARGE_S" "$DAY_PAUSE_S" "$DAY_FULL_S" "$DAY_MAXT" "$DAY_SAMPLES" >> "$_df.tmp"
+  mv -f "$_df.tmp" "$_df"
+}
+daily_tick() {
+  _dd=$(date +%Y-%m-%d)
+  if [ "$_dd" != "$DAY_DATE" ]; then
+    daily_write
+    daily_load_today
+  fi
+  _dsec=$_dt; [ "$_dsec" -gt 0 ] && [ "$_dsec" -le 600 ] || _dsec=0
+  if [ "$STATE_TXT" = carregando ] || [ "$STATE_TXT" = cheio ]; then
+    DAY_MWH=$(( DAY_MWH + MW * _dsec / 3600 ))
+  fi
+  case "$STATE_TXT" in
+    carregando) DAY_CHARGE_S=$(( DAY_CHARGE_S + _dsec )) ;;
+    pausado)    DAY_PAUSE_S=$(( DAY_PAUSE_S + _dsec )) ;;
+    cheio)      DAY_FULL_S=$(( DAY_FULL_S + _dsec )) ;;
+  esac
+  [ "$T10" -gt "$DAY_MAXT" ] && DAY_MAXT=$T10
+  DAY_SAMPLES=$(( DAY_SAMPLES + 1 ))
+  if [ "$HISTORY_SEC" -gt 0 ] && [ $(( $(cg_now) - LAST_DAILY )) -ge "$HISTORY_SEC" ]; then
+    LAST_DAILY=$(cg_now)
+    daily_write
+  fi
+}
+
+resolve_active() {
+  SRC=schedule; OVR_UNTIL=0
+  _nm=$(hhmm_to_min "$(date +%H:%M)")
+  sched_resolve "$_nm"
+  if [ -f "$CG_STATE/override" ]; then
+    IFS='|' read -r _op _ou < "$CG_STATE/override"
+    _ou=$(num "$_ou")
+    if [ "$_ou" -gt 0 ] && [ "$NOW" -ge "$_ou" ]; then
+      rm -f "$CG_STATE/override"; log INFO "perfil manual '$_op' expirou — voltando à agenda"
+    elif [ -n "$_op" ]; then
+      ACTIVE=$_op; SRC=manual; OVR_UNTIL=$_ou
+    fi
+  fi
+  if [ "$SRC" = schedule ]; then
+    if [ -n "$SCHED_PROFILE" ]; then ACTIVE=$SCHED_PROFILE; NOSCHED_WARNED=0
+    else
+      ACTIVE=
+      [ $NOSCHED_WARNED -eq 1 ] || { log WARN "agenda vazia ou ausente — sem perfil ativo (carga livre)"; NOSCHED_WARNED=1; }
+    fi
+  fi
+  if [ -n "$SCHED_NEXT_MIN" ]; then
+    NEXT_IN=$(( (SCHED_NEXT_MIN - _nm) * 60 - (NOW % 60) ))
+    [ "$NEXT_IN" -lt 0 ] && NEXT_IN=0
+    NEXT_TS=$(( NOW + NEXT_IN ))
+  else
+    NEXT_TS=0
+  fi
+}
+
+# ---------------- inicialização ----------------
+log INFO "ChargeGuard v$CG_VERSION iniciado (pid $$) SW=${SW_PATH:-—} CUR=${CUR_PATH:-—}($CUR_UNIT)"
+[ -n "$SW_PATH" ] || log WARN "nó de pausa não configurado — rode: cgctl discover"
+# restaura apenas o padrão capturado neste boot; nunca captura o valor atual como "default"
+cur_load_default
+[ -n "$CUR_DEFAULT" ] && cur_restore --cached-only
+if [ "$_cg_prev_paused" = 1 ] && [ -n "$SW_PATH" ]; then
+  PAUSED=1; HELD=1; PAUSE_SINCE=$(cg_now); PAUSE_REASON=$_cg_prev_reason; LAST_PAUSED=1
+  [ "$(rd "$SW_PATH")" = "$SW_OFF" ] || sw_write off
+  log INFO "pausa preservada após reinício do daemon (motivo: ${_cg_prev_reason:-—})"
+else
+  sw_write on   # sincroniza: garante que não herdamos uma pausa antiga
+fi
+echo "$(cg_now)" > "$CG_STATE/heartbeat"
+cg_uptime > "$CG_STATE/heartbeat_up"
+
+# ---------------- laço principal ----------------
+while :; do
+  [ -f "$CG_STATE/stopped" ] && exit 0
+  TICK=$((TICK+1)); NOW=$(cg_now)
+  _dt=$(( NOW - LAST_NOW )); [ "$_dt" -lt 0 ] && _dt=0; [ "$_dt" -gt 600 ] && _dt=0; LAST_NOW=$NOW
+  cg_load_conf
+  ready_load
+  [ -n "$DAY_DATE" ] || daily_load_today
+  echo "$NOW" > "$CG_STATE/heartbeat"
+  cg_uptime > "$CG_STATE/heartbeat_up"
+  [ $((TICK % 30)) -eq 0 ] && log_rotate
+
+  # supervisão mútua: reinicia o watchdog se sumiu
+  if cg_pid_alive "$CG_STATE/cgwatch.pid" cgwatch; then WD_OK=1
+  else
+    WD_OK=0
+    if [ -f "$CG_MODDIR/bin/cgwatch" ] && [ ! -f "$CG_STATE/stopped" ]; then
+      log WARN "watchdog ausente — reiniciando"
+      cg_spawn sh "$CG_MODDIR/bin/cgwatch"
+    fi
+  fi
+
+  # desativado pelo usuário
+  if [ "$ENABLED" != 1 ]; then
+    if [ $HELD -eq 1 ]; then sw_write on; cur_restore --cached-only; HELD=0; PAUSED=0; LIM_APPLIED=-1; SW_EFFECT=1; CUR_EFFECT=1; log INFO "controle desativado — carga normal restaurada"; fi
+    [ -n "$TH_APPLIED" ] && { th_restore; TH_APPLIED=; TH_APPLIED_PATH=; log INFO "limite nativo restaurado (desativado)"; }
+    NATIVE_CAP=0
+    READY_STATE=inactive; READY_HOLD=0; READY_ACTIVE=0
+    if [ "$LAST_PAUSED" = 1 ]; then LAST_EVENT=retomou; LAST_EVENT_REASON="desativado"; LAST_EVENT_TS=$NOW; PAUSE_REASON=; LAST_PAUSED=0; fi
+    STATUS_INTERVAL=$INTERVAL_IDLE; STATE_TXT=desativado; REASON=; write_status; sleep_tick "$INTERVAL_IDLE"; continue
+  fi
+
+  # conflito com ACC/DJS
+  ACC_RUN=0
+  if cg_acc_running; then ACC_RUN=1; fi
+  if [ "$ACC_STANDBY" = 1 ] && [ $ACC_RUN -eq 1 ]; then
+    [ $ACC_WARNED -eq 1 ] || { log WARN "ACC/DJS em execução — standby para evitar disputa pelos mesmos nós (desative o ACC ou use ACC_STANDBY=0)"; ACC_WARNED=1; }
+    if [ $HELD -eq 1 ]; then   # solta os nós para o ACC partir de um estado limpo
+      sw_write on; cur_restore --cached-only; HELD=0; PAUSED=0; PAUSED_CAP=0; LIM_APPLIED=-1; PWR_LIM=0; SW_EFFECT=1; CUR_EFFECT=1
+      log INFO "standby: nós liberados (carga normal restaurada)"
+    fi
+    [ -n "$TH_APPLIED" ] && { th_restore; TH_APPLIED=; TH_APPLIED_PATH=; log INFO "standby: limite nativo restaurado"; }
+    NATIVE_CAP=0
+    READY_STATE=inactive; READY_HOLD=0; READY_ACTIVE=0
+    if [ "$LAST_PAUSED" = 1 ]; then LAST_EVENT=retomou; LAST_EVENT_REASON="standby"; LAST_EVENT_TS=$NOW; PAUSE_REASON=; LAST_PAUSED=0; fi
+    STATUS_INTERVAL=$INTERVAL_IDLE; STATE_TXT=standby_acc; write_status; sleep_tick "$INTERVAL_IDLE"; continue
+  fi
+  ACC_WARNED=0
+
+  # ---- leitura de sensores (com validade e fail-safe) ----
+  _craw=$(rd "$BATT/capacity"); CAP=$(sint "$_craw"); CAP_OK=1
+  case "$_craw" in ''|*[!0-9]*) CAP_OK=0;; esac
+  if [ "$CAP_OK" = 1 ] && [ "$CAP" -le 100 ]; then CAP_LAST=$CAP; else CAP_OK=0; fi
+  [ "$CAP_OK" = 1 ] || CAP=$CAP_LAST
+
+  _traw=$(rd "$BATT/temp"); T10=0; TEMP_OK=1
+  case "$_traw" in
+    ''|-|*[!0-9.-]*|*?-*|*.*.*) TEMP_OK=0;;
+    *.*)
+      _ti=${_traw%%.*}; _tf=${_traw#*.}
+      _tf=${_tf}0; _tf=${_tf%"${_tf#?}"}
+      case "$_ti" in ''|-) TEMP_OK=0;; esac
+      case "$_tf" in *[!0-9]*) TEMP_OK=0;; esac
+      if [ "$TEMP_OK" = 1 ]; then
+        case "$_ti" in
+          -*) _tneg=1; _ti=${_ti#-} ;;
+          *)  _tneg=0 ;;
+        esac
+        _ti=${_ti##0}; [ -n "$_ti" ] || _ti=0
+        T10=$(( _ti * 10 + _tf ))
+        [ "$_tneg" = 1 ] && T10=$(( -T10 ))
+      fi ;;
+    *) _ti=$(sint "$_traw"); T10=$(( _ti * TEMP_MULT ));;
+  esac
+  if [ "$TEMP_OK" = 1 ] && { [ "$T10" -lt -300 ] || [ "$T10" -gt 1200 ]; }; then TEMP_OK=0; fi
+  if [ "$TEMP_OK" = 1 ]; then T_LAST=$T10; else T10=$T_LAST; fi
+
+  STAT=$(rd "$BATT/status"); STAT_OK=1; [ -n "$STAT" ] || STAT_OK=0
+  _c=$(abs "$(sint "$(rd "$BATT/current_now")")"); CUR_MA=$(( _c / CURRENT_NOW_DIV ))
+  _v=$(sint "$(rd "$BATT/voltage_now")");          VOLT_MV=$(( _v / VOLTAGE_NOW_DIV ))
+  MW=$(( CUR_MA * VOLT_MV / 1000 ))
+
+  # ---- carregador / saúde da bateria ----
+  CHG_TYPE=
+  for _p in "$PS/usb/type" "$PS/main/type" "$PS/mtk_charger/chr_type" "$PS/mtk_charger/type" "$PS/charger/type" "$PS/ac/type" "$BATT/type"; do
+    CHG_TYPE=$(rd "$_p"); [ -n "$CHG_TYPE" ] && break
+  done
+  CHG_TYPE=$(printf '%s' "$CHG_TYPE" | tr -d '\r\n')
+  _uv=0
+  for _p in "$PS/usb/voltage_now" "$PS/main/voltage_now" "$PS/mtk_charger/voltage_now" "$PS/charger/voltage_now" "$PS/ac/voltage_now" "$BATT/voltage_now"; do
+    _uv=$(sint "$(rd "$_p")"); [ "$_uv" -gt 0 ] && break
+  done
+  CHG_VNOW=$(( _uv / VOLTAGE_NOW_DIV ))
+  _uc=0
+  for _p in "$PS/usb/current_max" "$PS/main/current_max" "$PS/mtk_charger/current_max" "$PS/mtk_charger/input_current_limit" "$PS/charger/current_max" "$PS/ac/current_max"; do
+    _uc=$(abs "$(sint "$(rd "$_p")")"); [ "$_uc" -gt 0 ] && break
+  done
+  CHG_IMAX=$(( _uc / CURRENT_NOW_DIV ))
+  [ "$CHG_VNOW" -gt 0 ] || CHG_VNOW=$VOLT_MV
+  CHG_PMAX=$(( CHG_VNOW * CHG_IMAX / 1000 ))
+  _hf=$(sint "$(rd "$BATT/charge_full")"); _hd=$(sint "$(rd "$BATT/charge_full_design")")
+  HEALTH_FULL_MAH=0; HEALTH_DESIGN_MAH=0; HEALTH_PCT=0; HEALTH_CYCLES=$(sint "$(rd "$BATT/cycle_count")")
+  [ "$_hf" -gt 0 ] && HEALTH_FULL_MAH=$(( _hf / 1000 ))
+  [ "$_hd" -gt 0 ] && HEALTH_DESIGN_MAH=$(( _hd / 1000 ))
+  if [ "$_hf" -gt 0 ] && [ "$_hd" -gt 0 ]; then
+    HEALTH_PCT=$(( _hf * 100 / _hd )); [ "$HEALTH_PCT" -gt 100 ] && HEALTH_PCT=100
+  fi
+
+  # ---- perfil ativo ----
+  resolve_active
+  if [ -n "$ACTIVE" ]; then
+    if profile_load "$ACTIVE"; then NOPROF_WARNED=0
+    else
+      [ $NOPROF_WARNED -eq 1 ] || { log ERR "perfil '$ACTIVE' não existe em profiles.conf — usando carga livre"; NOPROF_WARNED=1; }
+    fi
+  else
+    profile_load "__nenhum__"; P_NAME=
+  fi
+  # ---- "pronta até" (deadline) ----
+  if [ "$CAP_OK" = 1 ] && ready_resolve "$(hhmm_to_min "$(date +%H:%M)")" "$CAP" "$SRC"; then
+    case $READY_STATE in
+      charging)
+        if profile_load "$READY_PROFILE"; then
+          READY_ACTIVE=1; ACTIVE=$READY_PROFILE; SRC=ready
+          P_PAUSE=$READY_TARGET; [ "$P_PAUSE" -gt 100 ] && P_PAUSE=100
+          P_RESUME=$(( P_PAUSE - 1 )); [ "$P_RESUME" -lt 0 ] && P_RESUME=0
+        else
+          log WARN "pronto até: perfil '$READY_PROFILE' não existe — seguindo a agenda"
+          READY_STATE=inactive; READY_ACTIVE=0
+          [ -n "$ACTIVE" ] && profile_load "$ACTIVE"
+        fi ;;
+      waiting) READY_HOLD=1 ;;
+    esac
+  else
+    READY_STATE=inactive; READY_ACTIVE=0; READY_HOLD=0
+  fi
+  # envelope de segurança: nenhum perfil passa dos tetos globais
+  HARD_CLAMPED=0
+  if [ "$P_WATTS" -gt "$HARD_MAX_W" ]; then P_WATTS=$HARD_MAX_W; HARD_CLAMPED=1; fi
+  if [ "$P_MA" -gt "$HARD_MAX_MA" ]; then P_MA=$HARD_MAX_MA; HARD_CLAMPED=1; fi
+  if [ "$P_MAXT" -gt "$HARD_MAX_TEMP" ]; then P_MAXT=$HARD_MAX_TEMP; HARD_CLAMPED=1; fi
+  if [ "$P_COOL" -gt "$HARD_MAX_TEMP" ]; then P_COOL=$HARD_MAX_TEMP; HARD_CLAMPED=1; fi
+  if [ "$HARD_CLAMPED" = 1 ]; then
+    [ "$HARD_LOGGED" = "$ACTIVE" ] || { log WARN "perfil '${ACTIVE:-—}' acima do envelope de segurança — limitado a W<=${HARD_MAX_W}, mA<=${HARD_MAX_MA}, max<=${HARD_MAX_TEMP}°C"; HARD_LOGGED=$ACTIVE; }
+  else
+    HARD_LOGGED=
+  fi
+  if [ "$ACTIVE" != "$CUR_PROFILE" ]; then
+    log INFO "perfil ativo: ${CUR_PROFILE:-—} -> ${ACTIVE:-—} ($SRC) | pausa ${P_PAUSE}% retoma ${P_RESUME}% ${P_WATTS}W ${P_MA}mA cool ${P_COOL}°C max ${P_MAXT}°C"
+    CUR_PROFILE=$ACTIVE; PWR_LIM=0; SETTLE=0; DOWN_STREAK=0; LOOP_OFF=0; PAUSED_CAP=0; COOLING=0; LAST_WATTS=$P_WATTS
+  elif [ "$P_WATTS" != "$LAST_WATTS" ]; then
+    log INFO "meta de potência alterada: ${LAST_WATTS}W -> ${P_WATTS}W"
+    PWR_LIM=0; SETTLE=0; DOWN_STREAK=0; LOOP_OFF=0; LAST_WATTS=$P_WATTS
+  fi
+
+  # ---- pausa manual (cgctl pause) ----
+  MANUAL_HOLD=0
+  if [ -f "$CG_STATE/hold" ]; then
+    read -r _hu < "$CG_STATE/hold"; _hu=$(num "$_hu")
+    if [ "$_hu" -gt 0 ] && [ "$NOW" -ge "$_hu" ]; then rm -f "$CG_STATE/hold"; log INFO "pausa manual expirou"
+    else MANUAL_HOLD=1; fi
+  fi
+
+  # ---- carregador conectado? ----
+  if cg_plugged; then PLUG=1; UNPLUG=0; UNPLUG_DONE=0; else PLUG=0; UNPLUG=$((UNPLUG+1)); fi
+
+  if [ $PLUG -eq 0 ]; then
+    if [ "$STAT_OK" = 0 ] && [ "$HAS_PRESENT" = 0 ] && [ "$PLUG_WARNED" = 0 ]; then
+      log WARN "status da bateria ilegível e sem 'present' — tratando como desconectado"
+      PLUG_WARNED=1
+    fi
+    if [ $UNPLUG_DONE -eq 0 ] && [ $UNPLUG -ge 2 ]; then
+      if [ $PAUSED -eq 1 ] && [ "$RELEASE_ON_UNPLUG" = 1 ] && [ "$HAS_PRESENT" = 1 ]; then
+        sw_write on; PAUSED=0; PAUSE_SINCE=0; log INFO "carregador removido — pausa liberada (cap ${CAP}%)"
+      fi
+      if [ $HELD -eq 1 ] && [ -n "$CUR_DEFAULT" ]; then cur_restore --cached-only; fi
+      PAUSED_CAP=0; THERMAL=0; HARD_THERMAL=0; PWR_LIM=0; SETTLE=0; DOWN_STREAK=0; LOOP_OFF=0; LIM_APPLIED=-1; UNPLUG_DONE=1
+      SW_EFFECT=1; CUR_EFFECT=1
+    fi
+    # fail-safe da pausa sem nó de presença: sem 'present'/'online' o kernel não deixa
+    # distinguir "entrada suspensa" de "carregador removido"; liberar por tempo aqui
+    # fazia a carga voltar sozinha depois de 30 min (overshoot de %). Só libera com
+    # presença confiável; nos outros casos a pausa sai pela histerese, agenda ou resume.
+    if [ $PAUSED -eq 1 ] && [ "$RELEASE_ON_UNPLUG" = 1 ] \
+       && [ "$PAUSE_UNPLUG_MAX_S" -gt 0 ] && [ "$PAUSE_SINCE" -gt 0 ] \
+       && [ $(( NOW - PAUSE_SINCE )) -ge "$PAUSE_UNPLUG_MAX_S" ]; then
+      if [ "$HAS_PRESENT" = 1 ]; then
+        sw_write on; PAUSED=0; PAUSED_CAP=0; PAUSE_SINCE=0
+        log WARN "carregador removido há ${PAUSE_UNPLUG_MAX_S}s — pausa liberada"
+      elif [ "$NO_PRESENT_WARNED" = 0 ]; then
+        NO_PRESENT_WARNED=1
+        log WARN "sem nó 'present'/'online': liberação por tempo desativada (a pausa sai pela histerese, pela agenda ou por 'cgctl resume')"
+      fi
+    fi
+    PREV_PLUG=0
+    READY_STATE=inactive; READY_HOLD=0; READY_ACTIVE=0
+    if [ "$LAST_PAUSED" = 1 ]; then LAST_EVENT=retomou; LAST_EVENT_REASON="desconectado"; LAST_EVENT_TS=$NOW; PAUSE_REASON=; LAST_PAUSED=0; fi
+    STATUS_INTERVAL=$INTERVAL_IDLE; STATE_TXT=desconectado; REASON=; MODE=nenhum
+    write_status; sleep_tick "$INTERVAL_IDLE"; continue
+  fi
+
+  # ---- tempo até cheio ----
+  TTF_S=0; TTF_SRC=
+  _ttf=$(sint "$(rd "$BATT/time_to_full_now")")
+  if [ "$_ttf" -gt 0 ]; then
+    TTF_S=$_ttf; TTF_SRC=sysfs
+  else
+    _cfull=$(sint "$(rd "$BATT/charge_full")"); _ccnt=$(sint "$(rd "$BATT/charge_counter")")
+    _cci=$(abs "$(sint "$(rd "$BATT/current_now")")")
+    if [ "$_cfull" -gt "$_ccnt" ] && [ "$_ccnt" -gt 0 ] && [ "$_cci" -gt 0 ]; then
+      TTF_S=$(( (_cfull - _ccnt) * 3600 / _cci )); TTF_SRC=est
+    fi
+  fi
+
+  # ---- sessão de carga (energia aproximada, mWh) ----
+  if [ "$PREV_PLUG" = 0 ]; then
+    SESSION_MWH=0
+  else
+    [ "$_dt" -gt 0 ] && [ "$PAUSED" -eq 0 ] && [ "$STAT" = Charging ] && SESSION_MWH=$(( SESSION_MWH + MW * _dt / 3600 ))
+  fi
+  PREV_PLUG=1
+
+  # ---- proteção térmica (max_temp) ----
+  [ "$P_MAXT" -gt 0 ] || THERMAL=0
+  if [ "$TEMP_OK" = 1 ]; then
+    TEMP_BAD=0
+    if [ "$TEMP_WARNED" = 1 ]; then log INFO "leitura de temperatura normalizada"; TEMP_WARNED=0; fi
+    if [ "$P_MAXT" -gt 0 ]; then
+      if [ $THERMAL -eq 0 ] && [ "$T10" -ge $(( P_MAXT * 10 )) ]; then
+        THERMAL=1; log WARN "temperatura $(fmt_temp "$T10")°C >= max_temp ${P_MAXT}°C — carga pausada"
+      elif [ $THERMAL -eq 1 ]; then
+        _rel=$(( P_MAXT - TEMP_HYST )); [ "$_rel" -lt 1 ] && _rel=1
+        if [ "$T10" -le $(( _rel * 10 )) ]; then
+          THERMAL=0; log INFO "temperatura $(fmt_temp "$T10")°C — proteção térmica liberada"
+        fi
+      fi
+    fi
+  else
+    TEMP_BAD=$((TEMP_BAD + 1))
+    [ "$TEMP_WARNED" = 1 ] || { log WARN "temperatura ilegível — proteção térmica indisponível"; TEMP_WARNED=1; }
+  fi
+  # teto absoluto de temperatura (independente do perfil)
+  _hrel=$(( HARD_MAX_TEMP - TEMP_HYST )); [ "$_hrel" -lt 1 ] && _hrel=1
+  if [ "$TEMP_OK" = 1 ] && [ "$T10" -ge $(( HARD_MAX_TEMP * 10 )) ]; then
+    [ "$HARD_THERMAL" = 1 ] || { HARD_THERMAL=1; log WARN "temperatura $(fmt_temp "$T10")°C >= teto absoluto ${HARD_MAX_TEMP}°C — pausando"; }
+  elif [ "$TEMP_OK" = 1 ] && [ "$HARD_THERMAL" = 1 ] && [ "$T10" -le $(( _hrel * 10 )) ]; then
+    HARD_THERMAL=0; log INFO "teto absoluto de temperatura liberado"
+  fi
+  SENSOR_FAIL=0
+  if [ "$PAUSE_ON_TEMP_FAIL" = 1 ] && [ "$P_MAXT" -gt 0 ] && [ "$TEMP_OK" = 0 ] && [ "$TEMP_BAD" -ge 3 ]; then
+    SENSOR_FAIL=1
+    [ "$TEMP_FAIL_LOGGED" = 1 ] || { log ERR "temperatura ilegível por 3 ciclos — pausando (fail-safe)"; TEMP_FAIL_LOGGED=1; }
+  elif [ "$TEMP_OK" = 1 ]; then
+    TEMP_FAIL_LOGGED=0
+  fi
+
+  # ---- histerese por capacidade ----
+  if [ "$P_PAUSE" -le 100 ] && [ "$CAP_OK" = 1 ]; then
+    if [ $PAUSED_CAP -eq 1 ]; then
+      [ "$CAP" -le "$P_RESUME" ] && PAUSED_CAP=0
+    else
+      [ "$CAP" -ge "$P_PAUSE" ] && PAUSED_CAP=1
+    fi
+  elif [ "$P_PAUSE" -gt 100 ]; then
+    PAUSED_CAP=0
+  fi
+
+  # ---- limite nativo (experimental): charge_control_end_threshold ----
+  NATIVE_CAP=0
+  if [ "$USE_NATIVE_THRESHOLD" = 1 ] && [ -n "$TH_PATH" ]; then
+    _want_th=100
+    [ "$PAUSED_CAP" -eq 1 ] && [ "$P_PAUSE" -le 100 ] && _want_th=$P_PAUSE
+    if [ "$_want_th" != "$TH_APPLIED" ] || [ "$TH_APPLIED_PATH" != "$TH_PATH" ]; then
+      if th_write "$_want_th"; then
+        TH_APPLIED=$_want_th; TH_APPLIED_PATH=$TH_PATH; NATIVE_CAP=1
+        log INFO "limite nativo: ${_want_th}% em $TH_PATH"
+      else
+        log WARN "não foi possível gravar o limite nativo em $TH_PATH — usando a pausa normal"
+        NATIVE_CAP=0
+      fi
+    else
+      NATIVE_CAP=1
+    fi
+  elif [ -n "$TH_APPLIED" ]; then
+    th_restore
+    TH_APPLIED=; TH_APPLIED_PATH=
+    log INFO "limite nativo restaurado (${TH_DEFAULT}%)"
+  fi
+
+  # ---- decisão da chave de carga ----
+  WANT_OFF=0; REASON=
+  [ $MANUAL_HOLD -eq 1 ] && { WANT_OFF=1; REASON=manual; }
+  [ $THERMAL -eq 1 ]     && { WANT_OFF=1; REASON="${REASON:+$REASON,}temperatura"; }
+  [ $PAUSED_CAP -eq 1 ] && [ $NATIVE_CAP -eq 0 ] && { WANT_OFF=1; REASON="${REASON:+$REASON,}capacidade"; }
+  [ $PAUSED_CAP -eq 1 ] && [ $NATIVE_CAP -eq 1 ] && REASON="${REASON:+$REASON,}capacidade"
+  [ $SENSOR_FAIL -eq 1 ] && { WANT_OFF=1; REASON="${REASON:+$REASON,}sensor"; }
+  [ $HARD_THERMAL -eq 1 ] && { WANT_OFF=1; REASON="${REASON:+$REASON,}hard-temp"; }
+  [ $READY_HOLD -eq 1 ] && { WANT_OFF=1; REASON="${REASON:+$REASON,}ready"; }
+
+  if [ $WANT_OFF -eq 1 ] && [ $PAUSED -eq 0 ]; then
+    if sw_write off; then
+      PAUSED=1; HELD=1; PAUSE_SINCE=$NOW
+      _rb=$(rd "$SW_PATH")
+      if [ "$_rb" = "$SW_OFF" ]; then SW_EFFECT=1; else SW_EFFECT=0; log WARN "nó de pausa não confirmou o valor (leu '$_rb', esperado '$SW_OFF')"; fi
+      log INFO "carga PAUSADA ($REASON) cap=${CAP}% temp=$(fmt_temp "$T10")°C perfil=${ACTIVE:-—}"
+    elif [ $NOSW_WARNED -eq 0 ]; then
+      NOSW_WARNED=1; log WARN "não foi possível pausar: nó SW_PATH ausente/inválido (rode cgctl discover)"
+    fi
+  elif [ $WANT_OFF -eq 0 ] && [ $PAUSED -eq 1 ]; then
+    sw_write on; PAUSED=0; PAUSE_SINCE=0
+    _rb=$(rd "$SW_PATH")
+    if [ "$_rb" = "$SW_ON" ]; then SW_EFFECT=1; else SW_EFFECT=0; log WARN "nó de pausa não confirmou a retomada (leu '$_rb', esperado '$SW_ON')"; fi
+    log INFO "carga RETOMADA cap=${CAP}% temp=$(fmt_temp "$T10")°C perfil=${ACTIVE:-—}"
+  elif [ $PAUSED -eq 1 ] && [ $((TICK % 6)) -eq 0 ]; then
+    sw_write off   # reforça (o kernel pode resetar ao reconectar)
+  fi
+
+  # ---- limite de corrente / potência ----
+  LIM=0; MODE=nenhum
+  if [ -n "$CUR_PATH" ]; then
+    if [ "$P_WATTS" -gt 0 ]; then
+      MODE=potencia
+      TGT=$(( P_WATTS * 1000 ))
+      if [ $PWR_LIM -eq 0 ]; then
+        _vv=$VOLT_MV; [ "$_vv" -gt 0 ] || _vv=4000
+        PWR_LIM=$(( TGT * 1000 / _vv ))
+        [ $PWR_LIM -lt "$CUR_MIN_MA" ] && PWR_LIM=$CUR_MIN_MA
+        [ $PWR_LIM -gt "$CUR_MAX_MA" ] && PWR_LIM=$CUR_MAX_MA
+        SETTLE=2
+        log INFO "meta ${P_WATTS}W: limite inicial estimado em ${PWR_LIM}mA (${_vv}mV)"
+      elif [ $LOOP_OFF -eq 0 ] && [ $PAUSED -eq 0 ] && [ $SETTLE -le 0 ] && [ "$STAT" = Charging ] && [ "$MW" -ge 1500 ]; then
+        NEWL=$PWR_LIM
+        if [ "$MW" -gt $(( TGT * POWER_TOL_HIGH / 100 )) ]; then
+          NEWL=$(( PWR_LIM * TGT / MW ))
+          _fl=$(( PWR_LIM * 60 / 100 )); [ $NEWL -lt $_fl ] && NEWL=$_fl
+          [ $NEWL -lt "$CUR_MIN_MA" ] && NEWL=$CUR_MIN_MA
+          DOWN_STREAK=$((DOWN_STREAK+1))
+          if [ $DOWN_STREAK -ge 8 ]; then
+            log WARN "limite de corrente sem efeito sobre a potência (${MW}mW com ${PWR_LIM}mA em $CUR_PATH) — controle de potência suspenso neste perfil"
+            LOOP_OFF=1; _vv=$VOLT_MV; [ "$_vv" -gt 0 ] || _vv=4000
+            NEWL=$(( TGT * 1000 / _vv ))
+          fi
+        elif [ "$MW" -lt $(( TGT * POWER_TOL_LOW / 100 )) ] && [ $(( CUR_MA * 100 )) -ge $(( PWR_LIM * 90 )) ]; then
+          NEWL=$(( PWR_LIM * TGT / MW ))
+          _ce=$(( PWR_LIM * 140 / 100 )); [ $NEWL -gt $_ce ] && NEWL=$_ce
+          [ $NEWL -gt "$CUR_MAX_MA" ] && NEWL=$CUR_MAX_MA
+          DOWN_STREAK=0
+        else DOWN_STREAK=0
+        fi
+        if [ $NEWL -ne $PWR_LIM ]; then
+          log DBG "malha de potência: ${MW}mW (meta ${TGT}mW) limite ${PWR_LIM}->${NEWL}mA"
+          PWR_LIM=$NEWL; SETTLE=2
+        fi
+      fi
+      [ $SETTLE -gt 0 ] && SETTLE=$((SETTLE-1))
+      LIM=$PWR_LIM
+    elif [ "$P_MA" -gt 0 ]; then
+      MODE=fixa; LIM=$P_MA
+      if [ "$LIM" -gt "$CUR_MAX_MA" ]; then
+        LIM=$CUR_MAX_MA
+        [ "$MA_WARNED" = 1 ] || { log WARN "P_MA acima de CUR_MAX_MA — limitado a ${CUR_MAX_MA}mA"; MA_WARNED=1; }
+      fi
+    fi
+
+    # cooldown térmico: reduz a corrente (por perfil; 0 = herda COOLDOWN_MA)
+    _cool_ma=$COOLDOWN_MA
+    [ "${P_COOL_MA:-0}" -gt 0 ] && _cool_ma=$P_COOL_MA
+    if [ "$P_COOL" -gt 0 ] && [ "$_cool_ma" -gt 0 ]; then
+      if [ $COOLING -eq 0 ] && [ "$T10" -ge $(( P_COOL * 10 )) ]; then
+        COOLING=1; log WARN "cooldown: $(fmt_temp "$T10")°C >= ${P_COOL}°C — corrente limitada a ${_cool_ma}mA"
+      elif [ $COOLING -eq 1 ] && [ "$T10" -le $(( P_COOL * 10 - 20 )) ]; then
+        COOLING=0; log INFO "cooldown encerrado ($(fmt_temp "$T10")°C)"
+      fi
+    else
+      COOLING=0
+      if [ "$P_COOL" -gt 0 ] && [ "$_cool_ma" -le 0 ] && [ "$COOL_WARNED" = 0 ]; then
+        log WARN "cooldown do perfil ignorado: cooldown_ma=0 em settings.conf"
+        COOL_WARNED=1
+      fi
+    fi
+    if [ $COOLING -eq 1 ] && { [ $LIM -eq 0 ] || [ $LIM -gt "$_cool_ma" ]; }; then LIM=$_cool_ma; MODE="${MODE}+cooldown"; fi
+
+    # aplica somente quando muda; reforço periódico SÓ do limite real (nunca do "sem limite")
+    _apply=0
+    [ "$LIM" -ne "$LIM_APPLIED" ] && _apply=1
+    [ "$LIM" -gt 0 ] && [ $((TICK % 6)) -eq 0 ] && _apply=1
+    if [ $_apply -eq 1 ]; then
+      if [ "$LIM" -eq 0 ]; then
+        # "sem limite" = não tocar no nó; restaura só se tínhamos aplicado um limite
+        [ "$LIM_APPLIED" -gt 0 ] && [ -n "$CUR_DEFAULT" ] && cur_restore --cached-only
+        CUR_EFFECT=1
+      else
+        # captura o padrão ANTES do primeiro limite (valor do sistema, não o nosso)
+        if [ -z "$CUR_DEFAULT" ] && ! cur_capture_default; then
+          [ "$CUR_WARNED" = 1 ] || { log WARN "não foi possível ler o padrão de $CUR_PATH; o limite será aplicado, mas não poderá ser restaurado"; CUR_WARNED=1; }
+        fi
+        if cur_write_ma "$LIM"; then
+          HELD=1
+          case $CUR_UNIT in mA) _exp=$LIM;; *) _exp=$(( LIM * 1000 ));; esac
+          _rb=$(sint "$(rd "$CUR_PATH")")
+          if [ -n "$_rb" ] && [ "$_rb" -ne 0 ] && [ "$_rb" -ne "$_exp" ]; then
+            [ "$CUR_EFFECT" = 0 ] || log WARN "nó de corrente não confirmou ${_exp} (leu ${_rb})"
+            CUR_EFFECT=0
+          else
+            CUR_EFFECT=1
+          fi
+        fi
+      fi
+      if [ "$LIM" -ne "$LIM_APPLIED" ]; then
+        _ls="${LIM}mA"; [ "$LIM" -eq 0 ] && _ls="padrão do sistema"
+        log INFO "limite de corrente: $_ls ($MODE)"
+      fi
+      LIM_APPLIED=$LIM
+    fi
+  elif [ "$P_WATTS" -gt 0 ] || [ "$P_MA" -gt 0 ]; then
+    [ "$((TICK % 360))" -eq 1 ] && log WARN "perfil pede limite de corrente/potência mas CUR_PATH não está configurado (rode cgctl discover)"
+  fi
+
+  # ---- último evento de pausa/retomada ----
+  _pnow=0
+  if [ $PAUSED -eq 1 ] || { [ $PAUSED_CAP -eq 1 ] && [ $NATIVE_CAP -eq 1 ]; }; then _pnow=1; fi
+  if [ "$_pnow" != "$LAST_PAUSED" ]; then
+    if [ "$_pnow" = 1 ]; then
+      LAST_EVENT=pausou; LAST_EVENT_REASON=${REASON:-?}; LAST_EVENT_TS=$NOW; PAUSE_REASON=$LAST_EVENT_REASON
+    else
+      LAST_EVENT=retomou; LAST_EVENT_REASON=${PAUSE_REASON:-fim}; LAST_EVENT_TS=$NOW; PAUSE_REASON=
+    fi
+    LAST_PAUSED=$_pnow
+  fi
+
+  # ---- estado exibido ----
+  if [ $PAUSED -eq 1 ] || { [ $PAUSED_CAP -eq 1 ] && [ $NATIVE_CAP -eq 1 ]; }; then STATE_TXT=pausado
+  else
+    case "$STAT" in Charging) STATE_TXT=carregando;; Full) STATE_TXT=cheio;; *) STATE_TXT=conectado;; esac
+  fi
+  STATUS_INTERVAL=$INTERVAL_CHARGING
+  write_status
+  daily_tick
+
+  # ---- resumo periódico ----
+  if [ "$LOG_STATS_MIN" -gt 0 ] && [ $(( NOW - LAST_STATS )) -ge $(( LOG_STATS_MIN * 60 )) ]; then
+    LAST_STATS=$NOW
+    log INFO "resumo: perfil=${ACTIVE:-—} estado=$STATE_TXT cap=${CAP}% temp=$(fmt_temp "$T10")°C potência=$(fmt_w "$MW")W corrente=${CUR_MA}mA limite=${LIM}mA"
+  fi
+  log DBG "ciclo $TICK: cap=$CAP temp=$T10 status=$STAT mw=$MW lim=$LIM paused=$PAUSED"
+
+  sleep_tick "$INTERVAL_CHARGING"
+done

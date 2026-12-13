@@ -1,0 +1,83 @@
+#!/system/bin/sh
+# ChargeGuard — watchdog: garante que o daemon (cgd) está vivo e respondendo
+CG_MODDIR=${CG_MODDIR:-/data/adb/modules/chargeguard}
+. "$CG_MODDIR/lib/cg-common.sh"
+
+cg_mkdirs
+cg_load_conf
+
+if cg_pid_alive "$CG_STATE/cgwatch.pid" cgwatch && [ "$_pp" != "$$" ]; then
+  echo "cgwatch já está em execução (pid $_pp)"; exit 0
+fi
+echo $$ > "$CG_STATE/cgwatch.pid"
+cg_oom $$
+
+trap 'exit 0' TERM INT HUP
+trap 'rm -f "$CG_STATE/cgwatch.pid"' EXIT
+
+RESTARTS=0
+WIN_START=$(cg_now)
+COOL_UNTIL=0
+TICK=0
+PREV_W=$(cg_now); PREV_U=$(cg_uptime); SKIP_STALE_UNTIL=0; SUSPEND_LOGGED=0
+log INFO "watchdog iniciado (pid $$)"
+
+while :; do
+  if [ -f "$CG_STATE/stopped" ]; then log INFO "parada solicitada — watchdog encerrando"; exit 0; fi
+  TICK=$((TICK+1))
+  cg_load_conf
+  NOW=$(cg_now)
+  UP=$(cg_uptime)
+  DW=$(( NOW - PREV_W )); DU=$(( UP - PREV_U ))
+  PREV_W=$NOW; PREV_U=$UP
+  # se o relógio de parede andou muito mais que o uptime, o aparelho dormiu:
+  # heartbeat fica velho por suspensão, não por processo travado. Dá carência
+  # de dois ciclos para o daemon voltar a escrever antes de reiniciar.
+  if [ $DW -gt $(( DU + 60 )) ]; then
+    SKIP_STALE_UNTIL=$(( UP + 2 * WD_INTERVAL ))
+    if [ $SUSPEND_LOGGED -eq 0 ]; then
+      log INFO "sistema suspenso por $(( DW - DU ))s — renovando a carência do heartbeat"
+      SUSPEND_LOGGED=1
+    fi
+  fi
+
+  if [ "$NOW" -ge "$COOL_UNTIL" ]; then
+    OK=1; WHY=; DPID=; STALE=0
+    if ! cg_pid_alive "$CG_STATE/cgd.pid" cgd; then
+      OK=0; WHY="processo ausente"
+    else
+      DPID=$_pp
+      HBW=$(num "$(rd "$CG_STATE/heartbeat")")
+      HBU=$(num "$(rd "$CG_STATE/heartbeat_up")")
+      AGE=$(( NOW - HBW ))
+      [ "$HBU" -gt 0 ] && AGE=$(( UP - HBU ))
+      LIM=$(wd_limit)
+      if [ "$HBW" -eq 0 ] || [ $AGE -gt $LIM ]; then
+        OK=0; WHY="sem heartbeat há ${AGE}s"; STALE=1
+      else
+        cg_oom "$DPID"
+      fi
+    fi
+    if [ $OK -eq 0 ] && [ $STALE -eq 1 ] && [ $UP -lt $SKIP_STALE_UNTIL ]; then
+      OK=1; WHY=
+      log DBG "heartbeat velho por suspensão — sem reinício (carência até ${SKIP_STALE_UNTIL}s de uptime)"
+    fi
+
+    if [ $OK -eq 0 ]; then
+      if [ $(( NOW - WIN_START )) -gt 600 ]; then RESTARTS=0; WIN_START=$NOW; fi
+      RESTARTS=$((RESTARTS+1))
+      if [ $RESTARTS -gt 5 ]; then
+        log ERR "mais de 5 reinícios em 10 min — aguardando 5 min antes de tentar de novo"
+        COOL_UNTIL=$(( NOW + 300 )); RESTARTS=0; WIN_START=$NOW
+      else
+        log WARN "daemon: $WHY — reiniciando (tentativa $RESTARTS)"
+        [ -n "$DPID" ] && kill -9 "$DPID" 2>/dev/null
+        rm -f "$CG_STATE/cgd.pid"
+        cg_spawn sh "$CG_MODDIR/bin/cgd"
+      fi
+    fi
+  fi
+
+  [ $((TICK % 20)) -eq 0 ] && log_rotate
+  sleep "$WD_INTERVAL" & _sp=$!; wait $_sp 2>/dev/null
+done

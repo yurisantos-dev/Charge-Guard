@@ -1,0 +1,191 @@
+#!/system/bin/sh
+# ChargeGuard — diagnóstico somente leitura (nós, sensores, config, serviço)
+CG_MODDIR=${CG_MODDIR:-/data/adb/modules/chargeguard}
+. "$CG_MODDIR/lib/cg-common.sh"
+
+JSON=0
+[ "$1" = --json ] && JSON=1
+OK=0; WARN=0; FAIL=0
+ok()   { OK=$((OK+1));     [ "$JSON" = 1 ] || echo "[OK]   $*"; }
+warn() { WARN=$((WARN+1)); [ "$JSON" = 1 ] || echo "[WARN] $*"; }
+fail() { FAIL=$((FAIL+1)); [ "$JSON" = 1 ] || echo "[FAIL] $*"; }
+info() { [ "$JSON" = 1 ] || echo "       $*"; }
+fmt_temp() { echo "$(( $1 / 10 )).$(( ($1 % 10 + 10) % 10 ))"; }
+
+cg_load_conf
+ready_load
+if [ "$JSON" != 1 ]; then
+  echo "ChargeGuard doctor v$CG_VERSION"
+  echo "plataforma: $(cg_platform)"
+  echo
+fi
+
+# 1. ambiente
+_uid=$(id -u 2>/dev/null)
+[ "$_uid" = 0 ] && ok "root (uid 0)" || fail "sem root (uid ${_uid:-?})"
+info "device=$(getprop ro.product.device 2>/dev/null) model=$(getprop ro.product.model 2>/dev/null) API=$(getprop ro.build.version.sdk 2>/dev/null)"
+info "selinux=$(getenforce 2>/dev/null)"
+
+# 2. configuração
+for _f in settings profiles schedule nodes ready; do
+  if [ -f "$CG_DATA/$_f.conf" ]; then
+    ok "$_f.conf presente"
+  else
+    case $_f in settings|profiles) fail "$_f.conf ausente" ;; *) warn "$_f.conf ausente" ;; esac
+  fi
+done
+if [ -f "$CG_DATA/ready.conf" ]; then
+  if _out=$(val_ready "$CG_DATA/ready.conf"); then
+    ok "ready.conf válido"
+  else
+    fail "ready.conf inválido"; info "$_out"
+  fi
+fi
+if [ -f "$CG_DATA/profiles.conf" ]; then
+  if _out=$(val_profiles "$CG_DATA/profiles.conf"); then
+    ok "profiles.conf válido"
+    [ -n "$_out" ] && info "$_out"
+  else
+    fail "profiles.conf inválido"; info "$_out"
+  fi
+fi
+if [ -f "$CG_DATA/schedule.conf" ]; then
+  if _out=$(val_schedule "$CG_DATA/schedule.conf" "$CG_DATA/profiles.conf"); then
+    ok "schedule.conf válido"
+    [ -n "$_out" ] && info "$_out"
+  else
+    fail "schedule.conf inválido"; info "$_out"
+  fi
+fi
+for _f in settings nodes ready; do
+  if [ -f "$CG_DATA/$_f.conf" ] && ! ( . "$CG_DATA/$_f.conf" ) >/dev/null 2>&1; then
+    fail "$_f.conf com erro de sintaxe"
+  fi
+done
+
+# 3. nós
+if [ -n "$SW_PATH" ]; then
+  if [ ! -e "$SW_PATH" ]; then
+    fail "SW_PATH não existe: $SW_PATH"
+  else
+    ok "SW_PATH existe"
+    [ -r "$SW_PATH" ] && ok "SW_PATH legível (valor atual: $(rd "$SW_PATH"))" || warn "SW_PATH não é legível (write-only)"
+    [ -w "$SW_PATH" ] && ok "SW_PATH gravável" || fail "SW_PATH sem permissão de escrita"
+    info "ligado='$SW_ON' desligado='$SW_OFF'"
+  fi
+else
+  warn "SW_PATH vazio — pausa indisponível (rode: cgctl discover)"
+fi
+if [ -n "$CUR_PATH" ]; then
+  if [ ! -e "$CUR_PATH" ]; then
+    fail "CUR_PATH não existe: $CUR_PATH"
+  else
+    ok "CUR_PATH existe"
+    [ -r "$CUR_PATH" ] && ok "CUR_PATH legível (valor atual: $(rd "$CUR_PATH"))" || warn "CUR_PATH não é legível"
+    [ -w "$CUR_PATH" ] && ok "CUR_PATH gravável" || fail "CUR_PATH sem permissão de escrita"
+    info "unidade=$CUR_UNIT"
+  fi
+else
+  warn "CUR_PATH vazio — limites de W/mA ficarão sem efeito"
+fi
+if [ -n "$TH_PATH" ]; then
+  if [ ! -e "$TH_PATH" ]; then
+    fail "TH_PATH não existe: $TH_PATH"
+  else
+    ok "TH_PATH existe (limite nativo experimental)"
+    [ -r "$TH_PATH" ] && ok "TH_PATH legível (valor atual: $(rd "$TH_PATH"))" || warn "TH_PATH não é legível"
+    [ -w "$TH_PATH" ] && ok "TH_PATH gravável" || fail "TH_PATH sem permissão de escrita"
+    info "padrão=$TH_DEFAULT nativo=$USE_NATIVE_THRESHOLD"
+  fi
+else
+  info "TH_PATH vazio — modo nativo indisponível (opcional)"
+fi
+_cb=$(rd "$BATT/charge_behaviour"); [ -n "$_cb" ] && info "charge_behaviour=$_cb"
+for _t in "$BATT/charge_control_end_threshold" "$PS/mtk_charger/charge_control_end_threshold" "$PS/charger/charge_control_end_threshold" "$PS/main/charge_control_end_threshold"; do
+  [ -e "$_t" ] && info "$_t = $(rd "$_t")"
+done
+
+# 4. sensores
+_craw=$(rd "$BATT/capacity"); _cap=$(sint "$_craw")
+case "$_craw" in
+  ''|*[!0-9]*) warn "capacity ilegível ('$_craw')" ;;
+  *) if [ "$_cap" -le 100 ]; then ok "capacity=${_cap}%"; else warn "capacity fora de 0..100 (=$_cap)"; fi ;;
+esac
+_traw=$(rd "$BATT/temp")
+case "$_traw" in
+  ''|-) warn "temp ilegível" ;;
+  *.*) info "temp=$_traw (decimal, aceito pelo daemon)" ;;
+  *[!0-9-]*) warn "temp não numérica ('$_traw')" ;;
+  *)
+    _t=$(( $(sint "$_traw") * TEMP_MULT ))
+    if [ "$_t" -ge -300 ] && [ "$_t" -le 1200 ]; then
+      ok "temp=$(fmt_temp "$_t")°C"
+    else
+      warn "temp fora de -30..120°C (=$_t; confira TEMP_MULT)"
+    fi ;;
+esac
+_st=$(rd "$BATT/status")
+[ -n "$_st" ] && ok "status=$_st" || warn "status da bateria ilegível"
+
+_c=$(sint "$(rd "$BATT/current_now")"); _ma=$(( _c / CURRENT_NOW_DIV ))
+_v=$(sint "$(rd "$BATT/voltage_now")"); _mv=$(( _v / VOLTAGE_NOW_DIV ))
+_mw=$(( _ma * _mv / 1000 ))
+if [ "$_mv" -ge 2500 ] && [ "$_mv" -le 5000 ]; then ok "tensão=${_mv}mV"; else warn "tensão fora de 2,5..5,0V (=${_mv}mV; confira VOLTAGE_NOW_DIV)"; fi
+if [ "$_ma" -ge 0 ] && [ "$_ma" -le 20000 ]; then ok "corrente=${_ma}mA"; else warn "corrente fora de 0..20A (=${_ma}mA; confira CURRENT_NOW_DIV)"; fi
+if [ "$_mw" -ge 0 ] && [ "$_mw" -le 200000 ]; then ok "potência=$((_mw / 1000)).$(( _mw % 1000 / 100 ))W"; else warn "potência implausível (=${_mw}mW)"; fi
+_usb_type=$(rd "$PS/usb/type"); [ -n "$_usb_type" ] || _usb_type=$(rd "$PS/mtk_charger/chr_type"); [ -n "$_usb_type" ] || _usb_type=$(rd "$PS/charger/type")
+_usb_v=$(sint "$(rd "$PS/usb/voltage_now")"); [ "$_usb_v" -gt 0 ] || _usb_v=$(sint "$(rd "$PS/mtk_charger/voltage_now")"); [ "$_usb_v" -gt 0 ] || _usb_v=$(sint "$(rd "$PS/charger/voltage_now")")
+_usb_i=$(sint "$(rd "$PS/usb/current_max")"); [ "$_usb_i" -gt 0 ] || _usb_i=$(sint "$(rd "$PS/mtk_charger/current_max")"); [ "$_usb_i" -gt 0 ] || _usb_i=$(sint "$(rd "$PS/charger/current_max")")
+if [ -n "$_usb_type" ] || [ "$_usb_v" -gt 0 ]; then
+  _uv=$(( _usb_v / VOLTAGE_NOW_DIV )); _ui=$(( _usb_i / CURRENT_NOW_DIV ))
+  ok "carregador: tipo=${_usb_type:-—} ${_uv}mV ${_ui}mA negociados (~$(( _uv * _ui / 1000 ))mW)"
+fi
+
+# 5. serviço
+if cg_pid_alive "$CG_STATE/cgd.pid" cgd; then
+  ok "daemon ativo (pid $_pp)"
+  _hbu=$(num "$(rd "$CG_STATE/heartbeat_up")")
+  if [ "$_hbu" -gt 0 ]; then _age=$(( $(cg_uptime) - _hbu )); else
+    _hb=$(num "$(rd "$CG_STATE/heartbeat")"); _age=$(( $(cg_now) - _hb )); fi
+  if [ "$_age" -ge 0 ] && [ "$_age" -le "$(wd_limit)" ]; then
+    ok "heartbeat há ${_age}s"
+  else
+    warn "heartbeat velho (${_age}s; limite $(wd_limit)s)"
+  fi
+else
+  warn "daemon parado"
+fi
+cg_pid_alive "$CG_STATE/cgwatch.pid" cgwatch && ok "watchdog ativo" || warn "watchdog parado"
+
+# 6. saúde da bateria (quando o kernel expõe)
+for _n in charge_full charge_full_design cycle_count charge_counter time_to_full_now; do
+  _val=$(rd "$BATT/$_n")
+  [ -n "$_val" ] && info "battery/$_n=$_val"
+done
+_cf=$(sint "$(rd "$BATT/charge_full")"); _cd=$(sint "$(rd "$BATT/charge_full_design")")
+[ "$_cf" -gt 0 ] && [ "$_cd" -gt 0 ] && ok "saúde da bateria ~$(( _cf * 100 / _cd ))% — $(( _cf / 1000 )) mAh cheia / $(( _cd / 1000 )) mAh projeto, $(( $(sint "$(rd "$BATT/cycle_count")") )) ciclos"
+
+# 7. envelope e log
+info "envelope: temp<=${HARD_MAX_TEMP}°C W<=${HARD_MAX_W} mA<=${HARD_MAX_MA}"
+info "efetivo: CUR_MAX_MA=${CUR_MAX_MA}mA TEMP_MULT=${TEMP_MULT} HISTORY_SEC=${HISTORY_SEC}s"
+if [ -f "$CG_DATA/ready.conf" ]; then
+  info "pronto até: by=${READY_BY} target=${READY_TARGET}% perfil=${READY_PROFILE} dias=${READY_DAYS} from=${READY_FROM}"
+else
+  info "pronto até: desligado (ready.conf ausente)"
+fi
+if [ -f "$CG_STATE/daily.csv" ]; then
+  _dl=$(wc -l < "$CG_STATE/daily.csv" 2>/dev/null); _dl=$(num "$_dl")
+  [ "$_dl" -gt 1 ] && info "resumo diário: $((_dl - 1)) dia(s) em daily.csv"
+fi
+if [ -f "$CG_LOG" ]; then
+  _errs=$(grep -c '\[ERR\]' "$CG_LOG" 2>/dev/null); _errs=$(num "$_errs")
+  [ "$_errs" -gt 0 ] && warn "$_errs linha(s) [ERR] no log" || ok "sem [ERR] no log"
+fi
+
+if [ "$JSON" = 1 ]; then
+  printf '{"version":"%s","ok":%s,"warn":%s,"fail":%s}\n' "$(json_esc "$CG_VERSION")" "$OK" "$WARN" "$FAIL"
+else
+  echo
+  echo "Resumo: $OK ok, $WARN aviso(s), $FAIL falha(s)"
+fi
+[ "$FAIL" -eq 0 ]

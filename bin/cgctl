@@ -1,0 +1,638 @@
+#!/system/bin/sh
+# ChargeGuard — interface de linha de comando
+CG_MODDIR=${CG_MODDIR:-/data/adb/modules/chargeguard}
+. "$CG_MODDIR/lib/cg-common.sh"
+cg_mkdirs
+cg_load_conf
+
+usage() {
+cat <<EOF
+ChargeGuard v$CG_VERSION — uso: cgctl <comando>
+
+  status                 resumo do estado atual
+  watch                  status atualizado a cada 2 s (Ctrl+C sai)
+  profiles               lista os perfis
+  schedule               mostra a agenda (marca o item vigente)
+  force <perfil> [min]   força um perfil (sem [min] = até rodar 'auto')
+  auto                   volta a seguir a agenda
+  pause [min]            pausa a carga manualmente
+  resume                 cancela a pausa manual
+  enable | disable       liga/desliga o controle (disable restaura carga normal)
+  set <CHAVE> <valor>    altera uma configuração (settings.conf / nodes.conf)
+  discover [--force]     descobre e testa os nós de pausa e de corrente
+  nodes                  lista nós candidatos e a configuração atual
+  validate               valida profiles.conf, schedule.conf e settings
+  log [N | -f]           últimas N linhas do log (padrão 40) ou acompanha
+  start | stop | restart controla daemon + watchdog
+  restore [--quiet]      restaura carga normal (sem daemon rodando)
+  save-b64 <tipo> <b64>  usado pelo WebUI (tipo: profiles | schedule | ready | settings)
+  health                 saúde do daemon e do watchdog (usado pelo WebUI)
+  settings               configurações efetivas (usado pelo WebUI)
+  ready                  configuração/previsão de "pronto até" (usado pelo WebUI)
+  daily [N]              resumo diário (CSV)
+  history [N]            últimas N amostras do histórico (CSV)
+  doctor [--json]        diagnóstico de nós, sensores, config e serviço
+  export [destino]       backup .tar.gz de configs, log e status
+  import <arquivo>       restaura um backup .tar.gz
+  version
+EOF
+}
+
+stop_proc() { # pidfile trecho
+  if cg_pid_alive "$1" "$2"; then
+    _sp2=$_pp; kill "$_sp2" 2>/dev/null
+    _i=0; while [ $_i -lt 10 ] && kill -0 "$_sp2" 2>/dev/null; do sleep 0.5; _i=$((_i+1)); done
+    kill -9 "$_sp2" 2>/dev/null
+  fi
+  rm -f "$1"
+}
+start_all() {
+  rm -f "$CG_STATE/stopped"
+  cg_pid_alive "$CG_STATE/cgd.pid" cgd || cg_spawn sh "$CG_MODDIR/bin/cgd"
+  sleep 1
+  cg_pid_alive "$CG_STATE/cgwatch.pid" cgwatch || cg_spawn sh "$CG_MODDIR/bin/cgwatch"
+}
+stop_all() {
+  touch "$CG_STATE/stopped"   # impede que daemon/watchdog se religuem mutuamente
+  stop_proc "$CG_STATE/cgwatch.pid" cgwatch
+  stop_proc "$CG_STATE/cgd.pid" cgd
+  # garante os nós limpos mesmo se o daemon foi morto sem passar pelo cleanup
+  cur_load_default
+  [ -n "$SW_PATH" ] && [ -w "$SW_PATH" ] && sw_write on
+  [ -n "$CUR_PATH" ] && [ -n "$CUR_DEFAULT" ] && cur_restore --cached-only
+  [ -n "$TH_PATH" ] && th_restore
+  return 0
+}
+fmt_temp() { echo "$(( $1 / 10 )).$(( ($1 % 10 + 10) % 10 ))"; }
+fmt_w()    { echo "$(( $1 / 1000 )).$(( ($1 % 1000) / 100 ))"; }
+
+cmd_status() {
+  if [ ! -f "$CG_STATE/status.kv" ]; then echo "sem dados — o daemon está rodando? (cgctl start)"; return 1; fi
+  . "$CG_STATE/status.kv"
+  _age=$(( $(cg_now) - TS ))
+  _dm="parado"; cg_pid_alive "$CG_STATE/cgd.pid" cgd && _dm="ativo (pid $_pp)"
+  _wm="parado"; cg_pid_alive "$CG_STATE/cgwatch.pid" cgwatch && _wm="ativo (pid $_pp)"
+  profile_load "$PROFILE"
+  echo "ChargeGuard v$CG_VERSION"
+  echo "Plataforma: $(cg_platform)"
+  echo "Daemon:     $_dm | Watchdog: $_wm | dados de ${_age}s atrás"
+  _rs=""; [ -n "$REASON" ] && _rs=" ($REASON)"
+  echo "Estado:     $STATE$_rs"
+  echo "Bateria:    ${CAP}%  $(fmt_temp "$T10")°C  [$BSTATUS]"
+  echo "Potência:   $(fmt_w "$MW") W  (${MA} mA @ ${MV} mV)"
+  _src="agenda"; [ "$SOURCE" = manual ] && _src="MANUAL"
+  if [ "$SOURCE" = manual ] && [ "$OVR_UNTIL" -gt 0 ]; then _src="MANUAL até $(date -d "@$OVR_UNTIL" +%H:%M 2>/dev/null || echo "$OVR_UNTIL")"; fi
+  echo "Perfil:     ${PROFILE:-—} ($_src)"
+  if [ -n "$PROFILE" ]; then
+    _pa="sem teto"; [ "$PAUSE_AT" -le 100 ] && _pa="pausa ${PAUSE_AT}% / retoma ${RESUME_AT}%"
+    _pw="sem limite"; [ "$TARGET_W" -gt 0 ] && _pw="meta ${TARGET_W} W"; [ "$TARGET_W" -eq 0 ] && [ "$P_MA" -gt 0 ] && _pw="fixa ${P_MA} mA"
+    echo "Limites:    $_pa | $_pw | cooldown ${P_COOL}°C | max ${P_MAXT}°C"
+  fi
+  [ "$LIMIT_MA" -gt 0 ] && echo "Aplicado:   limite de corrente em ${LIMIT_MA} mA ($LIMIT_MODE)"
+  echo "Próxima:    ${NEXT_TIME:-—} → ${NEXT_PROFILE:-—}"
+  if [ "${NEXT_TS:-0}" -gt 0 ]; then
+    _ni=$(( NEXT_TS - $(cg_now) )); [ "$_ni" -lt 0 ] && _ni=0
+    echo "Troca em:   $(( _ni / 60 )) min"
+  fi
+  [ -n "$LAST_EVENT" ] && echo "Último:     $LAST_EVENT${LAST_EVENT_REASON:+ ($LAST_EVENT_REASON)} há $(( ( $(cg_now) - LAST_EVENT_TS ) / 60 )) min"
+  if [ -n "$CHG_TYPE" ] || [ "${CHG_VNOW:-0}" -gt 0 ]; then
+    echo "Carregador: ${CHG_TYPE:-—} · $(fmt_w "${CHG_VNOW:-0}") V · $(fmt_w "${CHG_IMAX:-0}") A · $(fmt_w "${CHG_PMAX:-0}") W negociados"
+  fi
+  [ "${TTF_S:-0}" -gt 0 ] && echo "Até cheio:  $(( TTF_S / 3600 ))h $(( TTF_S % 3600 / 60 ))min${TTF_SRC:+ ($TTF_SRC)}"
+  [ "${HEALTH_PCT:-0}" -gt 0 ] && echo "Saúde:      ${HEALTH_PCT}% · ${HEALTH_FULL_MAH} mAh cheia / ${HEALTH_DESIGN_MAH} mAh projeto · ${HEALTH_CYCLES} ciclos"
+  [ -n "$READY_STATE" ] && [ "$READY_STATE" != off ] && [ "$READY_STATE" != inactive ] \
+    && echo "Pronto até: ${READY_AT:-—} (${READY_TARGET}%) — $READY_STATE, início ${READY_START:-—}"
+  [ "${NATIVE_CAP:-0}" = 1 ] && echo "Limite:     nativo ${TH_PATH:-—} (experimental)"
+  [ "$HOLD" = 1 ] && echo "Atenção:    pausa manual ativa (cgctl resume para cancelar)"
+  [ "${TEMP_OK:-1}" = 0 ] && echo "Atenção:    temperatura ilegível — proteção térmica em fail-safe"
+  [ "${CAP_OK:-1}" = 0 ] && echo "Atenção:    capacidade ilegível — histerese por % congelada"
+  [ "${STATUS_OK:-1}" = 0 ] && echo "Atenção:    status da bateria ilegível"
+  [ "${SW_EFFECT:-1}" = 0 ] && echo "Atenção:    nó de pausa não confirmou a escrita/retomada"
+  [ "${CUR_EFFECT:-1}" = 0 ] && echo "Atenção:    nó de corrente não confirmou o valor aplicado"
+  [ "${SESSION_MWH:-0}" -gt 0 ] && echo "Sessão:     $(( SESSION_MWH / 1000 )).$(( SESSION_MWH % 1000 / 100 )) Wh desde a conexão"
+  [ "$ACC" = 1 ] && echo "Atenção:    ACC/DJS detectado em execução — conflito de controle"
+  [ "$STATE" = standby_acc ] && echo "            ChargeGuard em standby (desative o ACC ou ACC_STANDBY=0)"
+  echo "Nós:        pausa=$([ "$SW_OK" = 1 ] && echo ok || echo 'NÃO CONFIGURADO') corrente=$([ "$CUR_OK" = 1 ] && echo ok || echo 'NÃO CONFIGURADO')"
+}
+
+cmd_profiles() {
+  [ -f "$CG_DATA/profiles.conf" ] || { echo "profiles.conf ausente"; return 1; }
+  printf '%-14s %6s %7s %7s %6s %9s %9s %8s\n' perfil pausa retoma mA W cooldown max_temp cool_mA
+  while IFS='|' read -r _n _a _b _c _d _e _f _g _x; do
+    _n=$(trim "$_n"); case "$_n" in ''|'#'*) continue;; esac
+    printf '%-14s %6s %7s %7s %6s %9s %9s %8s\n' "$_n" "$(trim "$_a")" "$(trim "$_b")" "$(trim "$_c")" "$(trim "$_d")" "$(trim "$_e")" "$(trim "$_f")" "$(trim "$_g")"
+  done < "$CG_DATA/profiles.conf"
+}
+cmd_schedule() {
+  [ -f "$CG_DATA/schedule.conf" ] || { echo "schedule.conf ausente"; return 1; }
+  sched_resolve "$(hhmm_to_min "$(date +%H:%M)")"
+  echo "Agora: $(date +%H:%M)  ($(sched_day_name "$(date +%w)"))"
+  _curday=$(( ( $(date +%w) - ${SCHED_CUR_DAY:-0} + 7 ) % 7 ))
+  while IFS='|' read -r _t _p _d _x; do
+    _t=$(trim "$_t"); _p=$(trim "$_p"); _d=$(trim "$_d")
+    case "$_t" in ''|'#'*) continue;; esac
+    _mk=" "
+    if [ "$_t" = "$SCHED_CUR_TIME" ] && sched_day_match "$_curday" "$_d"; then _mk="*"; fi
+    echo " $_mk $_t  $_p  (${_d:-todos})"
+  done < "$CG_DATA/schedule.conf"
+  echo "(* = vigente agora; próxima troca: ${SCHED_NEXT_TIME:-—} → ${SCHED_NEXT_PROFILE:-—})"
+}
+
+cmd_force() {
+  [ -n "$1" ] || { echo "uso: cgctl force <perfil> [minutos]"; return 1; }
+  printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_-]+$' || { echo "nome de perfil inválido"; return 1; }
+  profile_exists "$1" "$CG_DATA/profiles.conf" || { echo "perfil '$1' não existe"; return 1; }
+  _until=0
+  if [ -n "$2" ]; then
+    case $2 in *[!0-9]*) echo "minutos inválidos"; return 1;; esac
+    _until=$(( $(cg_now) + $2 * 60 ))
+  fi
+  echo "$1|$_until" > "$CG_STATE/override"
+  log INFO "cgctl: perfil '$1' forçado${2:+ por $2 min}"
+  cg_kick; echo "perfil '$1' forçado${2:+ por $2 min}"
+}
+cmd_auto() { rm -f "$CG_STATE/override"; log INFO "cgctl: voltou à agenda"; cg_kick; echo "seguindo a agenda"; }
+cmd_pause() {
+  _until=0
+  if [ -n "$1" ]; then case $1 in *[!0-9]*) echo "minutos inválidos"; return 1;; esac; _until=$(( $(cg_now) + $1 * 60 )); fi
+  echo "$_until" > "$CG_STATE/hold"
+  log INFO "cgctl: pausa manual${1:+ por $1 min}"; cg_kick; echo "carga pausada${1:+ por $1 min}"
+}
+cmd_resume() { rm -f "$CG_STATE/hold"; log INFO "cgctl: pausa manual cancelada"; cg_kick; echo "pausa manual cancelada"; }
+
+cmd_set() {
+  [ $# -ge 2 ] || { echo "uso: cgctl set CHAVE valor"; return 1; }
+  _key=$1; _val=$2
+  printf '%s' "$_key" | grep -Eq '^[A-Z_]+$' || { echo "chave inválida"; return 1; }
+  printf '%s' "$_val" | grep -Eq '^[A-Za-z0-9._/-]*$' || { echo "valor inválido (use letras, números, . _ / -)"; return 1; }
+  case " $CG_ALLKEYS " in *" $_key "*) ;; *) echo "chave desconhecida: $_key"; return 1;; esac
+  case " $CG_NUMKEYS " in
+    *" $_key "*) case $_val in ''|*[!0-9]*) echo "valor de $_key deve ser numérico"; return 1;; esac ;;
+  esac
+  case $_key in
+    CUR_UNIT)  case $_val in mA|uA) ;; *) echo "CUR_UNIT deve ser mA ou uA"; return 1;; esac ;;
+    LOG_LEVEL) case $_val in DBG|INFO|WARN|ERR) ;; *) echo "LOG_LEVEL inválido"; return 1;; esac ;;
+    TH_DEFAULT) case $_val in ''|*[!0-9]*) echo "TH_DEFAULT deve ser numérico (0-100)"; return 1;; esac
+                [ "$_val" -le 100 ] || { echo "TH_DEFAULT deve estar entre 0 e 100"; return 1; } ;;
+  esac
+  case " $CG_NODEKEYS " in *" $_key "*) _f=$CG_DATA/nodes.conf;; *) _f=$CG_DATA/settings.conf;; esac
+  touch "$_f"
+  grep -v "^$_key=" "$_f" > "$_f.tmp"
+  echo "$_key=$_val" >> "$_f.tmp"
+  mv -f "$_f.tmp" "$_f"
+  [ "$_key" = CUR_PATH ] && rm -f "$CG_STATE/cur_default"   # cache era do nó antigo
+  [ "$_key" = ENABLED ] && [ "$_val" = 0 ] && rm -f "$CG_STATE/hold"   # disable não deixa pausa presa
+  log INFO "cgctl: $_key=$_val"; cg_kick; echo "$_key=$_val"
+}
+
+cmd_nodes() {
+  echo "== configuração atual =="
+  echo "SW_PATH=${SW_PATH:-<vazio>} (ligado=$SW_ON desligado=$SW_OFF)"
+  echo "CUR_PATH=${CUR_PATH:-<vazio>} ($CUR_UNIT)"
+  echo "TH_PATH=${TH_PATH:-<vazio>} (padrão=$TH_DEFAULT, nativo=$USE_NATIVE_THRESHOLD)"
+  _cb=$(rd "$BATT/charge_behaviour"); [ -n "$_cb" ] && echo "charge_behaviour=$_cb"
+  echo "TH candidato:"
+  for _t in "$BATT/charge_control_end_threshold" "$PS/mtk_charger/charge_control_end_threshold" "$PS/charger/charge_control_end_threshold" "$PS/main/charge_control_end_threshold"; do
+    [ -e "$_t" ] && echo "  $_t = $(rd "$_t") $([ -w "$_t" ] && echo '(gravável)' || echo '(somente leitura)')"
+  done
+  echo; echo "== candidatos de pausa =="
+  sw_candidates | while IFS='|' read -r _p _on _off; do
+    if [ -e "$_p" ]; then echo "[existe] $_p = $(rd "$_p") $([ -w "$_p" ] && echo '(gravável)' || echo '(somente leitura)')  on=$_on off=$_off"
+    else echo "[  -   ] $_p"; fi
+  done
+  echo; echo "== candidatos de corrente =="
+  cur_candidates | while read -r _p; do
+    if [ -e "$_p" ]; then echo "[existe] $_p = $(rd "$_p") $([ -w "$_p" ] && echo '(gravável)' || echo '(somente leitura)')"
+    else echo "[  -   ] $_p"; fi
+  done
+  echo; echo "== sensores =="
+  for _f in capacity status temp current_now voltage_now charge_counter charge_full charge_full_design cycle_count time_to_full_now; do echo "battery/$_f = $(rd "$BATT/$_f")"; done
+  for _f in type voltage_now voltage_max current_now current_max; do echo "usb/$_f = $(rd "$PS/usb/$_f")"; done
+  for _f in chr_type type voltage_now voltage_max current_now current_max charging_enabled input_current_limit; do echo "mtk_charger/$_f = $(rd "$PS/mtk_charger/$_f")"; done
+  for _f in type voltage_now current_now current_max charging_enabled; do echo "charger/$_f = $(rd "$PS/charger/$_f")"; done
+  echo; echo "== outros arquivos graváveis relacionados =="
+  for _d in "$BATT" "$QCOM" "$PS/main" "$PS/usb" "$PS/mtk_charger" "$PS/charger" "$PS/ac"; do
+    [ -d "$_d" ] || continue
+    for _f in "$_d"/*; do
+      [ -f "$_f" ] && [ -w "$_f" ] || continue
+      case "${_f##*/}" in *suspend*|*charg*|*current*|*limit*|*restrict*|*fcc*|*enable*|*voltage*) echo "$_f = $(rd "$_f")";; esac
+    done
+  done
+}
+
+meas_ma() { # média de 3 leituras de corrente (mA)
+  _s=0
+  for _i in 1 2 3; do
+    _c=$(abs "$(sint "$(rd "$BATT/current_now")")"); _s=$(( _s + _c / CURRENT_NOW_DIV )); sleep 1
+  done
+  echo $(( _s / 3 ))
+}
+d_restore() {
+  [ -n "$D_PATH" ] && [ -n "$D_ORIG" ] || { D_PATH=; D_ORIG=; return 0; }
+  _dr=$D_PATH
+  { echo "$D_ORIG" > "$_dr"; } 2>/dev/null
+  if [ "$(rd "$_dr")" = "$D_ORIG" ]; then
+    log DBG "discover: restaurado $_dr=$D_ORIG"
+  else
+    log ERR "discover: falha ao restaurar $_dr (esperado $D_ORIG)"
+    echo "AVISO: não foi possível restaurar $_dr — confira manualmente" >&2
+  fi
+  D_PATH=; D_ORIG=
+}
+d_finish() {
+  [ "$D_FINISHED" = 1 ] && return 0
+  D_FINISHED=1
+  d_restore
+  trap - INT TERM HUP EXIT
+  # o discover parou o serviço; por padrão ele volta ao final (mesmo se estava parado),
+  # para a WebUI não ficar com status velho (SW_OK/CUR_OK=0). O harness usa CG_DISCOVER_START=0.
+  if [ "${CG_DISCOVER_START:-1}" = 1 ]; then
+    if [ "$D_WAS_RUNNING" = 1 ]; then
+      echo "reiniciando o serviço..."
+    else
+      echo "iniciando o serviço..."
+    fi
+    start_all
+  fi
+  return 0
+}
+
+cmd_discover() {
+  if cg_acc_running && [ "$1" != --force ]; then
+    echo "ACC/DJS está rodando; pare-o antes (ou use --force, sem garantia de leitura correta)."; return 1
+  fi
+  if ! cg_plugged; then echo "Conecte o carregador (de preferência o original de 120 W) e rode de novo."; return 1; fi
+  _cap=$(sint "$(rd "$BATT/capacity")")
+  if [ "$_cap" -ge 98 ]; then echo "Bateria em ${_cap}%: o teste precisa de carga em andamento (< 98%)."; return 1; fi
+  echo "== ChargeGuard discover == (não desconecte o carregador; ~1-2 min)"
+  echo "plataforma: $(cg_platform)"
+  # guarda a configuração atual: campos não confirmados serão preservados
+  _old_sw=$SW_PATH; _old_on=$SW_ON; _old_off=$SW_OFF; _old_cur=$CUR_PATH; _old_unit=$CUR_UNIT
+  _old_th=$TH_PATH; _old_thdef=$TH_DEFAULT
+  D_WAS_RUNNING=0; D_FINISHED=0; D_PATH=; D_ORIG=
+  if cg_pid_alive "$CG_STATE/cgd.pid" cgd || cg_pid_alive "$CG_STATE/cgwatch.pid" cgwatch; then D_WAS_RUNNING=1; fi
+  trap 'exit 1' INT TERM HUP
+  trap d_finish EXIT
+  stop_all            # restaura os nós mesmo que o daemon tenha morrido sem cleanup
+  sleep 2
+
+  _sw_found=; _sw_on=0; _sw_off=1
+  sw_candidates > "$CG_STATE/cand.sw"
+  while IFS='|' read -r _p _on _off; do
+    [ -e "$_p" ] || continue
+    if [ ! -w "$_p" ]; then echo "- $_p: existe mas não é gravável"; continue; fi
+    if [ ! -r "$_p" ]; then echo "- $_p: não é legível; teste ignorado (não seria possível restaurar)"; continue; fi
+    _orig=$(rd "$_p")
+    if [ -z "$_orig" ]; then echo "- $_p: valor original vazio; teste ignorado"; continue; fi
+    printf '%s' "- testando pausa em $_p ... "
+    D_PATH=$_p; D_ORIG=$_orig
+    { echo "$_off" > "$_p"; } 2>/dev/null; sleep 6
+    _st1=$(rd "$BATT/status"); _ma1=$(( $(abs "$(sint "$(rd "$BATT/current_now")")") / CURRENT_NOW_DIV ))
+    { echo "$_on" > "$_p"; } 2>/dev/null; sleep 6
+    _st2=$(rd "$BATT/status")
+    d_restore
+    if [ "$_st1" != Charging ] && [ "$_st2" = Charging ]; then
+      echo "OK (pausado: status=$_st1, ${_ma1} mA; retomado: $_st2)"
+      [ -n "$_sw_found" ] || { _sw_found=$_p; _sw_on=$_on; _sw_off=$_off; }
+    else echo "sem efeito (pausado: $_st1 ${_ma1} mA; retomado: $_st2)"; fi
+  done < "$CG_STATE/cand.sw"
+
+  _cur_found=; _cur_unit=uA
+  _base=$(meas_ma)
+  echo "- corrente base: ${_base} mA"
+  if [ "$_base" -lt 2500 ]; then
+    echo "  corrente baixa demais para testar com segurança (use o carregador original e bateria < 80%)."
+    echo "  Nó de pausa: testado/salvo independentemente."
+    echo "  Nó de corrente NÃO testado — mantendo o valor anterior (vazio na primeira vez)."
+    echo "  Rode de novo com a bateria < 80% para testar e salvar o nó de corrente."
+  else
+    cur_candidates > "$CG_STATE/cand.cur"
+    while read -r _p; do
+      [ -e "$_p" ] || continue
+      if [ ! -w "$_p" ]; then echo "- $_p: existe mas não é gravável"; continue; fi
+      if [ ! -r "$_p" ]; then echo "- $_p: não é legível; teste ignorado"; continue; fi
+      _orig=$(rd "$_p")
+      if [ -z "$_orig" ]; then echo "- $_p: valor original vazio; teste ignorado"; continue; fi
+      for _u in uA mA; do
+        printf '%s' "- testando limite em $_p ($_u) ... "
+        D_PATH=$_p; D_ORIG=$_orig
+        if [ "$_u" = uA ]; then { echo 1000000 > "$_p"; } 2>/dev/null; else { echo 1000 > "$_p"; } 2>/dev/null; fi
+        sleep 8
+        _m=$(meas_ma)
+        d_restore; sleep 4
+        if [ "$_m" -lt $(( _base * 70 / 100 )) ]; then
+          echo "OK (${_base} → ${_m} mA)"
+          [ -n "$_cur_found" ] || { _cur_found=$_p; _cur_unit=$_u; }
+          break
+        else echo "sem efeito (${_m} mA)"; fi
+      done
+    done < "$CG_STATE/cand.cur"
+  fi
+  rm -f "$CG_STATE/cand.sw" "$CG_STATE/cand.cur"
+
+  # limite nativo (experimental): detecta sem escrever
+  _th_found=; _th_def=100
+  for _thcand in "$BATT/charge_control_end_threshold" "$PS/mtk_charger/charge_control_end_threshold" "$PS/charger/charge_control_end_threshold" "$PS/main/charge_control_end_threshold" "$PS/usb/charge_control_end_threshold"; do
+    [ -e "$_thcand" ] && [ -w "$_thcand" ] && [ -r "$_thcand" ] || continue
+    _tv=$(sint "$(rd "$_thcand")")
+    if [ "$_tv" -ge 0 ] && [ "$_tv" -le 100 ]; then _th_found=$_thcand; _th_def=$_tv; break; fi
+  done
+  if [ -z "$_th_found" ]; then _th_found=$_old_th; _th_def=$_old_thdef; fi
+  [ -n "$_th_def" ] || _th_def=100
+
+  echo
+  # preserva o que não foi confirmado (não apaga uma configuração que funcionava)
+  _sw_kept=0; _cur_kept=0
+  if [ -z "$_sw_found" ]; then _sw_found=$_old_sw; _sw_on=$_old_on; _sw_off=$_old_off; _sw_kept=1; fi
+  if [ -z "$_cur_found" ]; then _cur_found=$_old_cur; _cur_unit=$_old_unit; _cur_kept=1; fi
+  [ -f "$CG_DATA/nodes.conf" ] && cp -f "$CG_DATA/nodes.conf" "$CG_DATA/nodes.conf.bak"
+  {
+    echo "# gerado por cgctl discover em $(date '+%F %T')"
+    echo "# campos não confirmados mantêm o valor anterior"
+    echo "SW_PATH=$_sw_found"; echo "SW_ON=$_sw_on"; echo "SW_OFF=$_sw_off"
+    echo "CUR_PATH=$_cur_found"; echo "CUR_UNIT=$_cur_unit"
+    echo "TH_PATH=$_th_found"; echo "TH_DEFAULT=${_th_def:-100}"
+  } > "$CG_DATA/nodes.conf"
+  rm -f "$CG_STATE/cur_default"   # o padrão anterior era de outro nó
+  log INFO "discover: SW=${_sw_found:-nenhum} CUR=${_cur_found:-nenhum}($_cur_unit)"
+  if [ "$_sw_kept" = 0 ]; then
+    echo "Pausa:    $_sw_found (ligado=$_sw_on desligado=$_sw_off)"
+  elif [ -n "$_old_sw" ]; then
+    echo "Pausa:    nenhum nó confirmado — mantido $_old_sw"
+  else
+    echo "Pausa:    NENHUM nó funcional — veja 'cgctl nodes'"
+  fi
+  if [ "$_cur_kept" = 0 ]; then
+    echo "Corrente: $_cur_found ($_cur_unit)"
+  elif [ -n "$_old_cur" ]; then
+    echo "Corrente: nenhum nó confirmado — mantido $_old_cur ($_cur_unit)"
+  else
+    echo "Corrente: nenhum nó eficaz — perfis com limite de W/mA ficarão sem efeito (pausa/retoma continua valendo; rode com bateria < 80% para testar)"
+  fi
+  if [ -n "$_th_found" ]; then
+    echo "Nativo:   $_th_found (padrão ${_th_def}%) [experimental; ative com: cgctl set USE_NATIVE_THRESHOLD 1]"
+  else
+    echo "Nativo:   nenhum charge_control_end_threshold — modo nativo indisponível"
+  fi
+  _cb=$(rd "$BATT/charge_behaviour"); [ -n "$_cb" ] && echo "Behaviour: $_cb (detectado; o controle usa o threshold)"
+  echo "Salvo em $CG_DATA/nodes.conf"
+  d_finish
+}
+
+cmd_validate() {
+  _bad=0
+  echo "== profiles.conf =="; val_profiles "$CG_DATA/profiles.conf" && echo "OK" || _bad=1
+  echo "== schedule.conf =="; val_schedule "$CG_DATA/schedule.conf" "$CG_DATA/profiles.conf" && echo "OK" || _bad=1
+  echo "== ready.conf =="
+  if [ -f "$CG_DATA/ready.conf" ]; then val_ready "$CG_DATA/ready.conf" && echo "OK" || _bad=1
+  else echo "ausente — usando os padrões (READY_ENABLED=0)"; fi
+  echo "== settings/nodes =="
+  for _f in "$CG_DATA/settings.conf" "$CG_DATA/nodes.conf"; do
+    if [ -f "$_f" ] && ! ( . "$_f" ) >/dev/null 2>&1; then echo "erro de sintaxe em $_f"; _bad=1; fi
+  done
+  [ -n "$SW_PATH" ] && [ ! -e "$SW_PATH" ] && { echo "SW_PATH não existe: $SW_PATH"; _bad=1; }
+  [ -n "$CUR_PATH" ] && [ ! -e "$CUR_PATH" ] && { echo "CUR_PATH não existe: $CUR_PATH"; _bad=1; }
+  [ -n "$TH_PATH" ] && [ ! -e "$TH_PATH" ] && { echo "TH_PATH não existe: $TH_PATH"; _bad=1; }
+  [ $_bad -eq 0 ] && echo "OK" ; return $_bad
+}
+
+cmd_save() { # tipo b64
+  _kind=$1; _tmp=$CG_STATE/save.$$
+  printf '%s' "$2" | base64 -d 2>/dev/null | tr -d '\r' > "$_tmp" || { echo "base64 inválido"; rm -f "$_tmp"; return 1; }
+  case $_kind in
+    profiles)
+      if ! _out=$(val_profiles "$_tmp"); then echo "$_out"; rm -f "$_tmp"; return 1; fi
+      [ -n "$_out" ] && echo "$_out"
+      # não remova um perfil que a agenda usa: o daemon cairia em "carga livre"
+      if [ -f "$CG_DATA/schedule.conf" ]; then
+        _missing=
+        while IFS='|' read -r _st _sp _sx; do
+          _st=$(trim "$_st"); _sp=$(trim "$_sp")
+          case "$_st" in ''|'#'*) continue;; esac
+          profile_exists "$_sp" "$_tmp" || _missing="$_missing $_sp"
+        done < "$CG_DATA/schedule.conf"
+        if [ -n "$_missing" ]; then
+          echo "ERRO: a agenda usa perfil(is) que seriam removidos:$_missing"
+          echo "Ajuste a agenda antes de salvar os perfis."
+          rm -f "$_tmp"; return 1
+        fi
+      fi
+      cp -f "$CG_DATA/profiles.conf" "$CG_DATA/profiles.conf.bak" 2>/dev/null
+      mv -f "$_tmp" "$CG_DATA/profiles.conf"
+      if [ -f "$CG_DATA/schedule.conf" ] && ! _w=$(val_schedule "$CG_DATA/schedule.conf" "$CG_DATA/profiles.conf"); then echo "AVISO: a agenda atual ficou inconsistente:"; echo "$_w"; fi ;;
+    schedule)
+      if ! _out=$(val_schedule "$_tmp" "$CG_DATA/profiles.conf"); then echo "$_out"; rm -f "$_tmp"; return 1; fi
+      cp -f "$CG_DATA/schedule.conf" "$CG_DATA/schedule.conf.bak" 2>/dev/null
+      mv -f "$_tmp" "$CG_DATA/schedule.conf" ;;
+    ready)
+      if ! _out=$(val_ready "$_tmp"); then echo "$_out"; rm -f "$_tmp"; return 1; fi
+      cp -f "$CG_DATA/ready.conf" "$CG_DATA/ready.conf.bak" 2>/dev/null
+      mv -f "$_tmp" "$CG_DATA/ready.conf" ;;
+    settings)
+      _err=0; : > "$_tmp.apply"
+      while IFS= read -r _line; do
+        case "$_line" in ''|'#'*) continue;; esac
+        _k=${_line%%=*}; _v=${_line#*=}
+        _k=$(trim "$_k"); _v=$(trim "$_v")
+        case " $CG_SETKEYS " in *" $_k "*) ;; *) echo "chave inválida: $_k"; _err=1; continue;; esac
+        case $_k in
+          LOG_LEVEL) case $_v in DBG|INFO|WARN|ERR) ;; *) echo "LOG_LEVEL inválido"; _err=1; continue;; esac ;;
+          *) case $_v in ''|*[!0-9]*) echo "$_k: valor numérico esperado"; _err=1; continue;; esac ;;
+        esac
+        printf '%s=%s\n' "$_k" "$_v" >> "$_tmp.apply"
+      done < "$_tmp"
+      if [ $_err -ne 0 ]; then rm -f "$_tmp" "$_tmp.apply"; return 1; fi
+      cp -f "$CG_DATA/settings.conf" "$CG_DATA/settings.conf.bak" 2>/dev/null
+      while IFS= read -r _line; do
+        _k=${_line%%=*}; _v=${_line#*=}
+        grep -v "^$_k=" "$CG_DATA/settings.conf" > "$CG_DATA/settings.conf.tmp"
+        printf '%s=%s\n' "$_k" "$_v" >> "$CG_DATA/settings.conf.tmp"
+        mv -f "$CG_DATA/settings.conf.tmp" "$CG_DATA/settings.conf"
+      done < "$_tmp.apply"
+      cg_load_conf
+      while IFS= read -r _line; do
+        _k=${_line%%=*}; _v=${_line#*=}
+        eval "_eff=\$$_k"
+        [ "$_eff" = "$_v" ] || echo "Ajustado: $_k=$_v -> $_eff"
+      done < "$_tmp.apply"
+      rm -f "$_tmp" "$_tmp.apply" ;;
+    *) echo "tipo inválido"; rm -f "$_tmp"; return 1;;
+  esac
+  log INFO "cgctl: $_kind atualizado pelo painel"; cg_kick; echo "OK — $_kind salvo"
+}
+
+cmd_ready() {
+  ready_load
+  printf 'READY_ENABLED=%s\nREADY_BY=%s\nREADY_TARGET=%s\nREADY_PROFILE=%s\nREADY_DAYS=%s\nREADY_FROM=%s\nREADY_MARGIN_MIN=%s\nREADY_RATE_MA=%s\nREADY_BATTERY_MAH=%s\n' \
+    "$READY_ENABLED" "$READY_BY" "$READY_TARGET" "$READY_PROFILE" "$READY_DAYS" "$READY_FROM" "$READY_MARGIN_MIN" "$READY_RATE_MA" "$READY_BATTERY_MAH"
+  if ready_resolve "$(hhmm_to_min "$(date +%H:%M)")" "$(sint "$(rd "$BATT/capacity")")" schedule; then
+    printf 'READY_STATE=%s\nREADY_AT=%s\nREADY_START=%s\nREADY_MIN=%s\n' "$READY_STATE" "$READY_AT" "$READY_START" "$READY_MIN"
+  else
+    echo "READY_STATE=inactive"
+  fi
+}
+cmd_daily() {
+  _df=$CG_STATE/daily.csv
+  [ -f "$_df" ] || { echo "sem resumo diário ainda (o daemon grava a cada HISTORY_SEC)"; return 1; }
+  tail -n "${1:-31}" "$_df"
+}
+
+cmd_settings() {
+  for _k in $CG_SETKEYS; do
+    eval "_v=\$$_k"
+    printf '%s=%s\n' "$_k" "$_v"
+  done
+}
+
+cmd_history() {
+  _hf=$CG_STATE/history.csv
+  [ -f "$_hf" ] || { echo "sem histórico ainda (HISTORY_SEC=0 ou daemon recém-iniciado)"; return 1; }
+  tail -n "${1:-120}" "$_hf"
+}
+
+cmd_health() {
+  _d=parado; _dp=0; cg_pid_alive "$CG_STATE/cgd.pid" cgd && { _d=ativo; _dp=$_pp; }
+  _w=parado; _wp=0; cg_pid_alive "$CG_STATE/cgwatch.pid" cgwatch && { _w=ativo; _wp=$_pp; }
+  _age=-1
+  _hbu=$(num "$(rd "$CG_STATE/heartbeat_up")")
+  if [ "$_hbu" -gt 0 ]; then _age=$(( $(cg_uptime) - _hbu )); else
+    _hb=$(num "$(rd "$CG_STATE/heartbeat")"); [ "$_hb" -gt 0 ] && _age=$(( $(cg_now) - _hb )); fi
+  _rs=$(grep -c 'daemon: .*reiniciando' "$CG_LOG" 2>/dev/null); _rs=$(num "$_rs")
+  _last=$(grep 'daemon: .*reiniciando' "$CG_LOG" 2>/dev/null | tail -n 1)
+  echo "daemon=$_d"; echo "daemon_pid=$_dp"; echo "watchdog=$_w"; echo "watchdog_pid=$_wp"
+  echo "heartbeat_age=$_age"; echo "restarts=$_rs"; echo "last_restart=$_last"; echo "log_level=$LOG_LEVEL"
+}
+
+cmd_restore() {
+  rm -f "$CG_STATE/hold"   # fail-safe: restore não deixa pausa manual armada
+  cur_load_default
+  _fail=0
+  if [ -n "$SW_PATH" ] && [ -w "$SW_PATH" ]; then sw_write on || _fail=1; fi
+  if [ -n "$CUR_PATH" ] && [ -n "$CUR_DEFAULT" ]; then cur_restore --cached-only || _fail=1; fi
+  if [ -n "$TH_PATH" ]; then th_restore || _fail=1; fi
+  if [ "$1" = --quiet ]; then
+    [ $_fail -eq 0 ] && log INFO "carga normal restaurada" || log ERR "restauração parcial — confira os nós"
+  else
+    [ $_fail -eq 0 ] && echo "carga normal restaurada" || echo "restauração parcial — confira os nós"
+  fi
+  return $_fail
+}
+
+cmd_export() {
+  _dest=${1:-}
+  if [ -z "$_dest" ]; then
+    if [ -n "${CG_EXPORT_DIR:-}" ]; then _dest=$CG_EXPORT_DIR
+    elif [ -d /sdcard/Download ] && [ -w /sdcard/Download ]; then _dest=/sdcard/Download
+    else _dest=$CG_DATA/export; fi
+  fi
+  mkdir -p "$_dest" 2>/dev/null || { echo "não foi possível criar $_dest"; return 1; }
+  _ts=$(date +%Y%m%d-%H%M%S)
+  _out=$_dest/chargeguard-$_ts.tar.gz
+  _stage=$CG_STATE/export.$$
+  rm -rf "$_stage"; mkdir -p "$_stage" || return 1
+  for _f in profiles.conf schedule.conf settings.conf nodes.conf ready.conf; do
+    [ -f "$CG_DATA/$_f" ] && cp -f "$CG_DATA/$_f" "$_stage/$_f"
+  done
+  [ -f "$CG_STATE/status.json" ] && cp -f "$CG_STATE/status.json" "$_stage/status.json"
+  [ -f "$CG_STATE/history.csv" ] && cp -f "$CG_STATE/history.csv" "$_stage/history.csv"
+  [ -f "$CG_STATE/daily.csv" ] && cp -f "$CG_STATE/daily.csv" "$_stage/daily.csv"
+  for _f in "$CG_LOGDIR"/chargeguard.log*; do [ -f "$_f" ] && cp -f "$_f" "$_stage/"; done
+  [ -f "$CG_MODDIR/bin/cgdoctor" ] && sh "$CG_MODDIR/bin/cgdoctor" > "$_stage/doctor.txt" 2>&1
+  if ! tar -czf "$_out" -C "$_stage" . 2>/dev/null; then
+    rm -f "$_out"
+    _out=$_dest/chargeguard-$_ts.tar
+    tar -cf "$_out" -C "$_stage" . 2>/dev/null || { rm -rf "$_stage"; echo "falha ao criar o backup"; return 1; }
+  fi
+  rm -rf "$_stage"
+  log INFO "backup: $_out"
+  echo "Backup: $_out"
+  return 0
+}
+
+cmd_import() {
+  _in=$1
+  [ -n "$_in" ] || { echo "uso: cgctl import <arquivo.tar.gz>"; return 1; }
+  [ -f "$_in" ] || { echo "arquivo não encontrado: $_in"; return 1; }
+  case $_in in
+    *.gz|*.tgz) _list=$(tar -tzf "$_in" 2>/dev/null) ;;
+    *)          _list=$(tar -tf  "$_in" 2>/dev/null) ;;
+  esac
+  if printf '%s\n' "$_list" | grep -Eq '(^/|(^|/)\.\./)'; then
+    echo "backup com caminhos inválidos"; return 1
+  fi
+  _stage=$CG_STATE/import.$$
+  rm -rf "$_stage"; mkdir -p "$_stage" || return 1
+  case $_in in
+    *.gz|*.tgz) tar -xzf "$_in" -C "$_stage" 2>/dev/null || { rm -rf "$_stage"; echo "falha ao extrair"; return 1; } ;;
+    *)          tar -xf  "$_in" -C "$_stage" 2>/dev/null || { rm -rf "$_stage"; echo "falha ao extrair"; return 1; } ;;
+  esac
+  if [ -f "$_stage/profiles.conf" ] && ! val_profiles "$_stage/profiles.conf" >/dev/null; then
+    echo "profiles.conf inválido no backup"; rm -rf "$_stage"; return 1
+  fi
+  for _f in settings.conf nodes.conf; do
+    if [ -f "$_stage/$_f" ] && ! ( . "$_stage/$_f" ) >/dev/null 2>&1; then
+      echo "$_f inválido no backup"; rm -rf "$_stage"; return 1
+    fi
+  done
+  if [ -f "$_stage/schedule.conf" ]; then
+    _pf=$_stage/profiles.conf; [ -f "$_pf" ] || _pf=$CG_DATA/profiles.conf
+    if ! val_schedule "$_stage/schedule.conf" "$_pf" >/dev/null; then
+      echo "schedule.conf inválido no backup"; rm -rf "$_stage"; return 1
+    fi
+  fi
+  if [ -f "$_stage/ready.conf" ]; then
+    _rpf=$_stage/profiles.conf; [ -f "$_rpf" ] || _rpf=$CG_DATA/profiles.conf
+    if ! val_ready "$_stage/ready.conf" "$_rpf" >/dev/null; then
+      echo "ready.conf inválido no backup"; rm -rf "$_stage"; return 1
+    fi
+  fi
+  _bk=$CG_DATA/state/backup-$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$_bk" 2>/dev/null
+  for _f in profiles.conf schedule.conf settings.conf nodes.conf ready.conf; do
+    [ -f "$CG_DATA/$_f" ] && cp -f "$CG_DATA/$_f" "$_bk/"
+  done
+  for _f in profiles.conf schedule.conf settings.conf nodes.conf ready.conf; do
+    [ -f "$_stage/$_f" ] && cp -f "$_stage/$_f" "$CG_DATA/$_f"
+  done
+  rm -rf "$_stage"
+  rm -f "$CG_STATE/cur_default"
+  cg_load_conf
+  cg_kick
+  log INFO "import: backup aplicado (anterior em $_bk)"
+  echo "Backup anterior: $_bk"
+  echo "Importado. Verifique com 'cgctl validate'."
+}
+
+case $1 in
+  status|"") cmd_status ;;
+  watch) while :; do clear; cmd_status; sleep 2; done ;;
+  profiles) cmd_profiles ;;
+  schedule) cmd_schedule ;;
+  force) shift; cmd_force "$@" ;;
+  auto) cmd_auto ;;
+  pause) shift; cmd_pause "$@" ;;
+  resume) cmd_resume ;;
+  enable) cmd_set ENABLED 1 ;;
+  disable) cmd_set ENABLED 0 ;;
+  set) shift; cmd_set "$@" ;;
+  discover) shift; cmd_discover "$@" ;;
+  nodes) cmd_nodes ;;
+  validate) cmd_validate ;;
+  log) case $2 in -f) tail -n 20 -f "$CG_LOG";; *) tail -n "${2:-40}" "$CG_LOG" 2>/dev/null || echo "sem log ainda";; esac ;;
+  start) start_all; cmd_status ;;
+  stop) stop_all; rm -f "$CG_STATE/hold"; echo "daemon e watchdog parados (carga normal restaurada)" ;;
+  restart) stop_all; sleep 1; start_all; echo "reiniciado" ;;
+  restore) shift; cmd_restore "$@" ;;
+  save-b64) shift; cmd_save "$@" ;;
+  health) cmd_health ;;
+  settings) cmd_settings ;;
+  ready) cmd_ready ;;
+  daily) shift; cmd_daily "$@" ;;
+  history) shift; cmd_history "$@" ;;
+  doctor) shift; sh "$CG_MODDIR/bin/cgdoctor" "$@" ;;
+  export) shift; cmd_export "$@" ;;
+  import) shift; cmd_import "$@" ;;
+  version|-v|--version) echo "ChargeGuard v$CG_VERSION" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac
