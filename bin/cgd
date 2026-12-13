@@ -405,7 +405,11 @@ while :; do
     _cfull=$(sint "$(rd "$BATT/charge_full")"); _ccnt=$(sint "$(rd "$BATT/charge_counter")")
     _cci=$(abs "$(sint "$(rd "$BATT/current_now")")")
     if [ "$_cfull" -gt "$_ccnt" ] && [ "$_ccnt" -gt 0 ] && [ "$_cci" -gt 0 ]; then
-      TTF_S=$(( (_cfull - _ccnt) * 3600 / _cci )); TTF_SRC=est
+      # est: (µAh / µA) * 3600. Divide por 1000 antes de multiplicar para
+      # evitar overflow de 32 bits (mksh usa int32) mantendo o valor típico.
+      _ttf_d=$(( (_cfull - _ccnt) / 1000 )); [ "$_ttf_d" -ge 1 ] || _ttf_d=1
+      _ttf_i=$(( _cci / 1000 )); [ "$_ttf_i" -ge 1 ] || _ttf_i=1
+      TTF_S=$(( _ttf_d * 3600 / _ttf_i )); TTF_SRC=est
     fi
   fi
 
