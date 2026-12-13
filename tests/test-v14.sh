@@ -6,7 +6,7 @@
 make_data
 make_sysfs
 write_nodes
-write_profiles 'total|64|60|0|0|0|0'
+write_profiles 'total|80|70|0|0|0|0'
 write_schedule '00:00|total'
 
 cg() { CG_MODDIR=$CG_ROOT CG_DATA=$D CG_PS=$PS CG_QCOM=$S/qcom "$SH" "$CG_ROOT/bin/cgctl" "$@"; }

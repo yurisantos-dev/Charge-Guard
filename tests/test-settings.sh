@@ -12,7 +12,7 @@ cat > "$D/settings.conf" <<'EOF'
 ENABLED=2
 POWER_TOL_HIGH=80
 POWER_TOL_LOW=90
-CUR_MIN_MA=20000
+CUR_MIN_MA=1500
 CUR_MAX_MA=1000
 TEMP_MULT=0
 PAUSE_ON_TEMP_FAIL=7
@@ -28,7 +28,7 @@ assert_eq "$TEMP_MULT" 1 "TEMP_MULT 0 vira 1"
 assert_eq "$PAUSE_ON_TEMP_FAIL" 1 "PAUSE_ON_TEMP_FAIL inválido vira 1"
 assert_eq "$PAUSE_UNPLUG_MAX_S" 1800 "PAUSE_UNPLUG_MAX_S inválido volta ao padrão"
 assert_eq "$CUR_MIN_MA" 1000 "CUR_MIN_MA/CUR_MAX_MA invertidos são trocados"
-assert_eq "$CUR_MAX_MA" 20000 "CUR_MAX_MA recebe o valor maior"
+assert_eq "$CUR_MAX_MA" 1500 "CUR_MAX_MA recebe o valor maior"
 
 INTERVAL_IDLE=60; INTERVAL_CHARGING=10
 assert_eq "$(wd_limit)" 180 "wd_limit usa o maior intervalo x3"

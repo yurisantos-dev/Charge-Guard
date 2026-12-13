@@ -26,7 +26,7 @@ echo 5000000 > "$NODE"; CUR_DEFAULT=
 if cur_load_default; then ok "cache do mesmo boot carregado"; else not_ok "cache do mesmo boot carregado"; fi
 assert_eq "$CUR_DEFAULT" "3000000" "cache vence o valor atual"
 
-echo 1000000 > "$NODE"; CUR_DEFAULT=
+echo 1000000 > "$NODE"
 cur_restore --cached-only
 assert_file_eq "$NODE" 3000000 "restore --cached-only repõe o cache"
 
