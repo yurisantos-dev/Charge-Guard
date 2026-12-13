@@ -583,10 +583,12 @@
             <div class="surface">
                 <div class="ctl">
                     <button class="btn" id="lRef" type="button">Atualizar</button>
+                    <button class="btn" id="bLogTxt" type="button">Salvar .txt</button>
                     <label class="field field--short"><span>Nível mínimo</span><select id="lLvl" aria-label="Nível mínimo do log"><option>DBG</option><option>INFO</option><option>WARN</option><option>ERR</option></select></label>
                     <label class="check"><input type="checkbox" id="lWarn"> Só avisos e erros</label>
                     <label class="check"><input type="checkbox" id="lAuto"> Automático</label>
                 </div>
+                <p class="hint2" id="lTxtOut" aria-live="polite"></p>
                 <pre id="lOut">…</pre>
             </div>
         </section>
@@ -1087,6 +1089,20 @@ async function loadLog(){
 }
 $('lRef').onclick=loadLog;$('lWarn').onchange=loadLog;$('lLvl').onchange=()=>run('set LOG_LEVEL '+$('lLvl').value);
 let lt;$('lAuto').onchange=e=>{clearInterval(lt);if(e.target.checked)lt=setInterval(()=>{if(!document.hidden)loadLog();},5000);};
+$('bLogTxt').onclick=async()=>{
+  if(DEMO){$('lTxtOut').textContent='(demo) arquivo simulado em /sdcard/Download/chargeguard-log.txt';toast('modo demo');return;}
+  const b=$('bLogTxt');b.disabled=true;$('lTxtOut').textContent='gerando…';
+  const r=await exec(CG+' log export');
+  b.disabled=false;
+  const out=(r.out+r.err).trim();
+  if(r.errno===0&&/Log: /.test(out)){
+    $('lTxtOut').textContent='Salvo em: '+out.replace(/^[\s\S]*Log: /,'').trim();
+    toast('log salvo em .txt');
+  }else{
+    $('lTxtOut').textContent='Falha ao salvar o log: '+(out||'erro');
+    toast('falha ao salvar o log');
+  }
+};
 
 /* ---- nós ---- */
 $('nList').onclick=async()=>{$('nOut').textContent='…';const r=await exec(CG+' nodes');$('nOut').textContent=(r.out+r.err).trim();};

@@ -23,6 +23,7 @@ ChargeGuard v$CG_VERSION — uso: cgctl <comando>
   nodes                  lista nós candidatos e a configuração atual
   validate               valida profiles.conf, schedule.conf e settings
   log [N | -f]           últimas N linhas do log (padrão 40) ou acompanha
+  log export [dir]       salva o log completo em um .txt (usado pelo WebUI)
   start | stop | restart controla daemon + watchdog
   restore [--quiet]      restaura carga normal (sem daemon rodando)
   save-b64 <tipo> <b64>  usado pelo WebUI (tipo: profiles | schedule | ready | settings)
@@ -549,6 +550,32 @@ cmd_export() {
   return 0
 }
 
+cmd_log_export() {
+  _dest=${1:-}
+  if [ -z "$_dest" ]; then
+    if [ -n "${CG_LOG_EXPORT_DIR:-}" ]; then _dest=$CG_LOG_EXPORT_DIR
+    elif [ -d /sdcard/Download ] && [ -w /sdcard/Download ]; then _dest=/sdcard/Download
+    else _dest=$CG_DATA/export; fi
+  fi
+  mkdir -p "$_dest" 2>/dev/null || { echo "não foi possível criar $_dest"; return 1; }
+  _ts=$(date +%Y%m%d-%H%M%S)
+  _out=$_dest/chargeguard-log-$_ts.txt
+  {
+    echo "ChargeGuard v$CG_VERSION — log exportado em $(date '+%F %T')"
+    echo "Dispositivo: $(getprop ro.product.model 2>/dev/null) ($(getprop ro.product.device 2>/dev/null)) | Android $(getprop ro.build.version.release 2>/dev/null)"
+    echo
+    for _f in "$CG_LOG" "$CG_LOG.1" "$CG_LOG.2"; do
+      [ -f "$_f" ] || continue
+      echo "========== ${_f##*/} =========="
+      cat "$_f" 2>/dev/null
+      echo
+    done
+  } > "$_out" 2>/dev/null || { echo "falha ao gravar $_out"; return 1; }
+  log INFO "log exportado: $_out"
+  echo "Log: $_out"
+  return 0
+}
+
 cmd_import() {
   _in=$1
   [ -n "$_in" ] || { echo "uso: cgctl import <arquivo.tar.gz>"; return 1; }
@@ -618,7 +645,11 @@ case $1 in
   discover) shift; cmd_discover "$@" ;;
   nodes) cmd_nodes ;;
   validate) cmd_validate ;;
-  log) case $2 in -f) tail -n 20 -f "$CG_LOG";; *) tail -n "${2:-40}" "$CG_LOG" 2>/dev/null || echo "sem log ainda";; esac ;;
+  log) case $2 in
+         -f) tail -n 20 -f "$CG_LOG" ;;
+         export|--export) shift 2; cmd_log_export "$@" ;;
+         *) tail -n "${2:-40}" "$CG_LOG" 2>/dev/null || echo "sem log ainda" ;;
+       esac ;;
   start) start_all; cmd_status ;;
   stop) stop_all; rm -f "$CG_STATE/hold"; echo "daemon e watchdog parados (carga normal restaurada)" ;;
   restart) stop_all; sleep 1; start_all; echo "reiniciado" ;;

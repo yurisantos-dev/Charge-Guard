@@ -42,4 +42,14 @@ if cgctl force '.*' >/dev/null 2>&1; then not_ok "force rejeita nome inválido";
 if cgctl set TEMP_MULT abc >/dev/null 2>&1; then not_ok "set rejeita valor não numérico"; else ok "set rejeita valor não numérico"; fi
 if cgctl set LOG_LEVEL FOO >/dev/null 2>&1; then not_ok "set rejeita LOG_LEVEL inválido"; else ok "set rejeita LOG_LEVEL inválido"; fi
 
+# log export: gera um .txt com o log completo
+printf '2026-01-01 00:00:00 [WARN] linha de teste do export\n' > "$D/log/chargeguard.log"
+cgctl log export "$D/exporttest" > "$D/logexp.out" 2>&1
+_lf=$(ls "$D"/exporttest/chargeguard-log-*.txt 2>/dev/null | head -n 1)
+if [ -n "$_lf" ] && grep -q 'linha de teste do export' "$_lf" && grep -q 'ChargeGuard v' "$_lf"; then
+  ok "log export gera .txt com o log"
+else
+  not_ok "log export gera .txt com o log"
+fi
+
 summary

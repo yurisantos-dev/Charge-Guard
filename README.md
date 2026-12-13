@@ -72,7 +72,8 @@ calor e registra tudo em log + painel web. É o substituto "no vibes" do ACC + D
 Navegação inferior: **Status · Perfis · Agenda · Resumo · Mais**.
 Em **Mais**: Configurações, Histórico, Watchdog, Log e Nós.
 Tema Material You claro/escuro, gráficos inspecionáveis por toque, export/import e
-checklist de primeiro uso.
+checklist de primeiro uso. Na aba **Log**, o botão **Salvar .txt** grava o log completo
+em `/sdcard/Download/` (ou no diretório informado).
 
 ## CLI (`cgctl`, atalho `cg`)
 
@@ -86,7 +87,7 @@ checklist de primeiro uso.
 | `set CHAVE valor` | altera `settings.conf`/`nodes.conf` com validação |
 | `discover` / `nodes` | descobre e testa nós / lista candidatos e configuração |
 | `validate` | valida perfis, agenda, settings e nós |
-| `log [N\|-f]` | últimas N linhas / acompanhar |
+| `log [N\|-f]` / `log export [dir]` | últimas N linhas / acompanhar / salva o log completo em um `.txt` |
 | `start` `stop` `restart` | controla daemon + watchdog |
 | `restore` | restaura carga normal (sem daemon) |
 | `settings` | valores efetivos das configurações (usado pela WebUI) |
