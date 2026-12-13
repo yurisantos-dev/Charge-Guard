@@ -1,3 +1,4 @@
+#!/system/bin/sh
 # ChargeGuard — instalador (KernelSU / APatch / Magisk)
 SKIPUNZIP=0
 API=${API:-$(getprop ro.build.version.sdk)}

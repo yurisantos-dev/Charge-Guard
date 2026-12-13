@@ -527,7 +527,7 @@ ready_resolve() { # minuto_atual capacidade source -> READY_STATE/ACTIVE/HOLD/ST
   fi
   sched_day_match "$_rbyday" "$READY_DAYS" || return 1
   READY_TARGET=$(num "$READY_TARGET")
-  if [ "$_rcap" -ge "$READY_TARGET" ]; then READY_STATE=done; return 0; fi
+  if [ "$_rcap" -ge "$READY_TARGET" ]; then READY_STATE='done'; return 0; fi
   _rneed=$(( (READY_TARGET - _rcap) * READY_BATTERY_MAH / 100 ))
   _rmins=$(( _rneed * 60 / READY_RATE_MA + READY_MARGIN_MIN ))
   _rstart=$(( _rby - _rmins )); while [ "$_rstart" -lt 0 ]; do _rstart=$(( _rstart + 1440 )); done
