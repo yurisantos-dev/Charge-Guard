@@ -1,0 +1,3 @@
+# Projeto para Android/Linux: força LF em todos os arquivos de texto.
+# Evita que o Git do Windows grave CRLF e quebre os scripts do módulo no aparelho.
+* text=auto eol=lf

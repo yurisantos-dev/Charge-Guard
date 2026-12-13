@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Testes e análise (sh/dash/mksh + ShellCheck)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mksh shellcheck zip unzip
+
+      - name: Checar sintaxe (dash)
+        run: |
+          for f in customize.sh service.sh action.sh uninstall.sh build.sh \
+                   lib/cg-common.sh bin/cgctl bin/cgd bin/cgdoctor bin/cgwatch \
+                   tests/*.sh; do
+            dash -n "$f"
+          done
+          echo "sintaxe dash OK"
+
+      - name: Checar sintaxe (mksh)
+        run: |
+          for f in customize.sh service.sh action.sh uninstall.sh build.sh \
+                   lib/cg-common.sh bin/cgctl bin/cgd bin/cgdoctor bin/cgwatch \
+                   tests/*.sh; do
+            mksh -n "$f"
+          done
+          echo "sintaxe mksh OK"
+
+      - name: ShellCheck
+        run: |
+          shellcheck -x -S warning \
+            -e SC1090,SC1091,SC2034,SC2154 \
+            customize.sh service.sh action.sh uninstall.sh build.sh \
+            lib/cg-common.sh bin/cgctl bin/cgd bin/cgdoctor bin/cgwatch
+
+      - name: Suíte de testes (dash)
+        run: sh tests/run.sh
+
+      - name: Suíte de testes (mksh)
+        run: SH=mksh sh tests/run.sh
+
+      - name: Build do zip
+        run: sh build.sh
+
+      - name: Verificar zip (module.prop na raiz)
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile("build/chargeguard-v1.0.zip")
+          assert "module.prop" in z.namelist(), "module.prop ausente da raiz do zip"
+          print("zip OK:", len(z.namelist()), "arquivos")
+          PY
