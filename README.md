@@ -31,7 +31,7 @@ Substitui ACC + DJS.
 
 ## Instalação
 
-1. Instale `chargeguard-v1.0.zip` e **reinicie**.
+1. Instale `chargeguard-v1.0.1.zip` e **reinicie**.
 2. Com carregador conectado e bateria < 98 %, descubra os nós:
    ```sh
    su -c "sh /data/adb/modules/chargeguard/bin/cgctl discover"
@@ -80,7 +80,7 @@ Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.c
 
 ```sh
 sh tests/run.sh   # sysfs falso, sem aparelho
-sh build.sh       # gera build/chargeguard-v1.0.zip
+sh build.sh       # gera build/chargeguard-v1.0.1.zip
 ```
 
 ## Licença e aviso

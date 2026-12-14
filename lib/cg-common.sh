@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # ChargeGuard — biblioteca comum (carregada por cgd, cgwatch e cgctl)
 
-CG_VERSION="1.0"
+CG_VERSION="1.0.1"
 CG_MODDIR=${CG_MODDIR:-/data/adb/modules/chargeguard}
 CG_DATA=${CG_DATA:-/data/adb/chargeguard}
 CG_STATE=$CG_DATA/state

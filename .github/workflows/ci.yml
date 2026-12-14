@@ -58,8 +58,10 @@ jobs:
       - name: Verificar zip (module.prop na raiz)
         run: |
           python3 - <<'PY'
-          import zipfile
-          z = zipfile.ZipFile("build/chargeguard-v1.0.zip")
+          import glob, zipfile
+          files = glob.glob("build/chargeguard-v*.zip")
+          assert len(files) == 1, files
+          z = zipfile.ZipFile(files[0])
           assert "module.prop" in z.namelist(), "module.prop ausente da raiz do zip"
-          print("zip OK:", len(z.namelist()), "arquivos")
+          print("zip OK:", files[0], len(z.namelist()), "arquivos")
           PY

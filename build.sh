@@ -1,9 +1,10 @@
 #!/bin/sh
-# ChargeGuard — empacota o módulo em build/chargeguard-v1.0.zip
+# ChargeGuard — empacota o módulo em build/chargeguard-<versão>.zip (versão do module.prop)
 # Requer: zip  (module.prop precisa ficar na raiz do zip)
 set -e
 ROOT=$(cd "$(dirname "$0")" && pwd)
-VERSION=v1.0
+VERSION=$(sed -n 's/^version=//p' "$ROOT/module.prop" | head -n 1)
+[ -n "$VERSION" ] || VERSION=v1.0.1
 OUT="$ROOT/build"
 ZIP="$OUT/chargeguard-$VERSION.zip"
 mkdir -p "$OUT"
