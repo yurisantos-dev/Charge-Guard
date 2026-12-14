@@ -43,4 +43,15 @@ printf 'noite|80|60|0|0|0|0\n' > "$D/profiles.conf"
 if profile_exists noite "$D/profiles.conf"; then ok "profile_exists encontra nome"; else not_ok "profile_exists encontra nome"; fi
 if profile_exists '.*' "$D/profiles.conf"; then not_ok "profile_exists é literal, não regex"; else ok "profile_exists é literal, não regex"; fi
 
+# carregamento seguro: configs não executam shell
+_PWN="$D/pwned-conf"
+{
+  printf 'ENABLED=1\n'
+  printf 'BADKEY=$(touch %s)\n' "$_PWN"
+  printf 'SW_PATH=$(touch %s)\n' "$_PWN"
+} > "$D/settings.conf"
+cg_load_conf
+if [ -e "$_PWN" ]; then not_ok "cg_load_conf não executa config"; else ok "cg_load_conf não executa config"; fi
+assert_eq "$ENABLED" 1 "config válida ainda carrega"
+
 summary

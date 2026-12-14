@@ -388,8 +388,11 @@ cmd_validate() {
   if [ -f "$CG_DATA/ready.conf" ]; then val_ready "$CG_DATA/ready.conf" && echo "OK" || _bad=1
   else echo "ausente — usando os padrões (READY_ENABLED=0)"; fi
   echo "== settings/nodes =="
-  for _f in "$CG_DATA/settings.conf" "$CG_DATA/nodes.conf"; do
-    if [ -f "$_f" ] && ! ( . "$_f" ) >/dev/null 2>&1; then echo "erro de sintaxe em $_f"; _bad=1; fi
+  for _f in settings.conf nodes.conf; do
+    if [ -f "$CG_DATA/$_f" ]; then
+      if _out=$(val_conf_file "$CG_DATA/$_f" "$CG_ALLKEYS"); then echo "OK ($_f)"
+      else echo "$_f inválido:"; echo "$_out"; _bad=1; fi
+    fi
   done
   [ -n "$SW_PATH" ] && [ ! -e "$SW_PATH" ] && { echo "SW_PATH não existe: $SW_PATH"; _bad=1; }
   [ -n "$CUR_PATH" ] && [ ! -e "$CUR_PATH" ] && { echo "CUR_PATH não existe: $CUR_PATH"; _bad=1; }
@@ -597,8 +600,10 @@ cmd_import() {
     echo "profiles.conf inválido no backup"; rm -rf "$_stage"; return 1
   fi
   for _f in settings.conf nodes.conf; do
-    if [ -f "$_stage/$_f" ] && ! ( . "$_stage/$_f" ) >/dev/null 2>&1; then
-      echo "$_f inválido no backup"; rm -rf "$_stage"; return 1
+    if [ -f "$_stage/$_f" ]; then
+      if ! _out=$(val_conf_file "$_stage/$_f" "$CG_ALLKEYS"); then
+        echo "$_f inválido no backup"; echo "$_out"; rm -rf "$_stage"; return 1
+      fi
     fi
   done
   if [ -f "$_stage/schedule.conf" ]; then

@@ -99,20 +99,86 @@ cg_defaults() {
   CUR_PATH=; CUR_UNIT=uA
   TH_PATH=; TH_DEFAULT=100
 }
-safe_source() {
+# ---------- carregamento seguro de configurações (sem executar shell) ----------
+_CG_CR=$(printf '\r' 2>/dev/null)
+_CG_TAB=$(printf '\t' 2>/dev/null)
+conf_trim() { # define _CTV com $1 sem espaços/tabs/CR nas bordas (sem subshell)
+  _CTV=$1
+  while :; do
+    case $_CTV in
+      ' '*) _CTV=${_CTV#?} ;;
+      "$_CG_TAB"*) _CTV=${_CTV#?} ;;
+      "$_CG_CR"*) _CTV=${_CTV#?} ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case $_CTV in
+      *' ') _CTV=${_CTV%?} ;;
+      *"$_CG_TAB") _CTV=${_CTV%?} ;;
+      *"$_CG_CR") _CTV=${_CTV%?} ;;
+      *) break ;;
+    esac
+  done
+}
+conf_value_ok() { # chave valor -> 0 se o valor é válido para a chave
+  case $1 in
+    LOG_LEVEL)  case $2 in DBG|INFO|WARN|ERR) return 0;; esac; return 1 ;;
+    CUR_UNIT)   case $2 in mA|uA) return 0;; esac; return 1 ;;
+    SW_PATH|CUR_PATH|TH_PATH)
+                case $2 in *[!A-Za-z0-9._/-]*) return 1;; esac; return 0 ;;
+    TH_DEFAULT) case $2 in ''|*[!0-9]*) return 1;; esac
+                [ "$2" -ge 0 ] && [ "$2" -le 100 ] && return 0; return 1 ;;
+    READY_ENABLED) case $2 in 0|1) return 0;; esac; return 1 ;;
+    READY_BY|READY_FROM)
+                printf '%s' "$2" | grep -Eq '^([01][0-9]|2[0-3]):[0-5][0-9]$' && return 0; return 1 ;;
+    READY_TARGET|READY_MARGIN_MIN|READY_RATE_MA|READY_BATTERY_MAH)
+                case $2 in ''|*[!0-9]*) return 1;; esac; return 0 ;;
+    READY_PROFILE) case $2 in *[!A-Za-z0-9_-]*) return 1;; esac; return 0 ;;
+    READY_DAYS) val_days "$2" ;;
+    *)          case $2 in ''|*[!0-9]*) return 1;; esac; return 0 ;;
+  esac
+}
+conf_load_safe() { # arquivo "chaves permitidas" — NUNCA executa o arquivo
   [ -f "$1" ] || return 0
-  if ( . "$1" ) >/dev/null 2>&1; then
-    . "$1"
-  elif [ "$CONF_ERR_LOGGED" != "$1" ]; then
-    CONF_ERR_LOGGED=$1
-    log ERR "erro de sintaxe em $1 — arquivo ignorado"
-  fi
+  _cs_keys=" $2 "
+  while IFS= read -r _cs_line || [ -n "$_cs_line" ]; do
+    case $_cs_line in ''|'#'*) continue;; esac
+    _cs_line=${_cs_line%%#*}
+    case $_cs_line in *=*) ;; *) continue;; esac
+    conf_trim "${_cs_line%%=*}"; _cs_key=$_CTV
+    conf_trim "${_cs_line#*=}";  _cs_val=$_CTV
+    [ -n "$_cs_key" ] || continue
+    case "$_cs_keys" in *" $_cs_key "*) ;; *) continue;; esac
+    conf_value_ok "$_cs_key" "$_cs_val" || continue
+    eval "$_cs_key=\$_cs_val"   # chave da lista branca + valor já validado
+  done < "$1"
+  return 0
+}
+val_conf_file() { # arquivo "chaves permitidas" -> imprime erros; 0 se OK
+  _vf_keys=" $2 "; _vf_err=0; _vf_n=0
+  [ -f "$1" ] || { echo "arquivo ausente: $1"; return 1; }
+  while IFS= read -r _vf_line || [ -n "$_vf_line" ]; do
+    _vf_n=$((_vf_n+1))
+    case $_vf_line in ''|'#'*) continue;; esac
+    _vf_line=${_vf_line%%#*}
+    case $_vf_line in
+      *=*) ;;
+      *) echo "linha $_vf_n: esperado CHAVE=valor"; _vf_err=$((_vf_err+1)); continue ;;
+    esac
+    conf_trim "${_vf_line%%=*}"; _vf_key=$_CTV
+    conf_trim "${_vf_line#*=}";  _vf_val=$_CTV
+    [ -n "$_vf_key" ] || { echo "linha $_vf_n: chave vazia"; _vf_err=$((_vf_err+1)); continue; }
+    case "$_vf_keys" in *" $_vf_key "*) ;; *) echo "linha $_vf_n: chave desconhecida '$_vf_key'"; _vf_err=$((_vf_err+1)); continue;; esac
+    conf_value_ok "$_vf_key" "$_vf_val" || { echo "linha $_vf_n: valor inválido para $_vf_key"; _vf_err=$((_vf_err+1)); }
+  done < "$1"
+  [ $_vf_err -eq 0 ]
 }
 cg_load_conf() {
   cg_defaults
   for _k in $CG_NUMKEYS; do eval "_def_$_k=\$$_k"; done
-  safe_source "$CG_DATA/settings.conf"
-  safe_source "$CG_DATA/nodes.conf"
+  conf_load_safe "$CG_DATA/settings.conf" "$CG_ALLKEYS"
+  conf_load_safe "$CG_DATA/nodes.conf" "$CG_ALLKEYS"
   for _k in $CG_NUMKEYS; do
     eval "_v=\$$_k"
     case "$_v" in
@@ -489,7 +555,8 @@ val_schedule() { # arquivo_agenda arquivo_perfis
 ready_load() {
   READY_ENABLED=0; READY_BY=07:00; READY_TARGET=80; READY_PROFILE=carga_total
   READY_DAYS=1-5; READY_FROM=18:00; READY_MARGIN_MIN=30; READY_RATE_MA=2500; READY_BATTERY_MAH=5000
-  [ -f "$CG_DATA/ready.conf" ] && safe_source "$CG_DATA/ready.conf"
+  [ -f "$CG_DATA/ready.conf" ] && conf_load_safe "$CG_DATA/ready.conf" \
+    "READY_ENABLED READY_BY READY_TARGET READY_PROFILE READY_DAYS READY_FROM READY_MARGIN_MIN READY_RATE_MA READY_BATTERY_MAH"
   [ "$READY_ENABLED" = 1 ] || READY_ENABLED=0
   printf '%s' "$READY_BY" | grep -Eq '^([01][0-9]|2[0-3]):[0-5][0-9]$' || READY_BY=07:00
   printf '%s' "$READY_FROM" | grep -Eq '^([01][0-9]|2[0-3]):[0-5][0-9]$' || READY_FROM=18:00

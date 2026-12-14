@@ -57,9 +57,9 @@ if [ -f "$CG_DATA/schedule.conf" ]; then
     fail "schedule.conf inválido"; info "$_out"
   fi
 fi
-for _f in settings nodes ready; do
-  if [ -f "$CG_DATA/$_f.conf" ] && ! ( . "$CG_DATA/$_f.conf" ) >/dev/null 2>&1; then
-    fail "$_f.conf com erro de sintaxe"
+for _f in settings nodes; do
+  if [ -f "$CG_DATA/$_f.conf" ] && ! val_conf_file "$CG_DATA/$_f.conf" "$CG_ALLKEYS" >/dev/null; then
+    fail "$_f.conf inválido (chave/valor)"
   fi
 done
 

@@ -52,4 +52,22 @@ else
   not_ok "log export gera .txt com o log"
 fi
 
+# import seguro: backup malicioso é rejeitado sem executar comandos
+_PWN2="$D/pwned-import"
+mkdir -p "$D/malstage"
+{
+  printf 'ENABLED=1\n'
+  printf 'BADKEY=$(touch %s)\n' "$_PWN2"
+} > "$D/malstage/settings.conf"
+printf 'SW_PATH=\n' > "$D/malstage/nodes.conf"
+printf 'noite|80|60|0|0|0|0\n' > "$D/malstage/profiles.conf"
+printf '00:00|noite\n' > "$D/malstage/schedule.conf"
+tar -czf "$D/mal.tar.gz" -C "$D/malstage" . 2>/dev/null
+if cgctl import "$D/mal.tar.gz" > "$D/imp-mal.out" 2>&1; then
+  not_ok "import rejeita settings.conf malicioso"
+else
+  ok "import rejeita settings.conf malicioso"
+fi
+if [ -e "$_PWN2" ]; then not_ok "import não executa comandos"; else ok "import não executa comandos"; fi
+
 summary
