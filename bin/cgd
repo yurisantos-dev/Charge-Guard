@@ -439,6 +439,7 @@ while :; do
     if [ "$P_MAXT" -gt 0 ]; then
       if [ $THERMAL -eq 0 ] && [ "$T10" -ge $(( P_MAXT * 10 )) ]; then
         THERMAL=1; log WARN "temperatura $(fmt_temp "$T10")°C >= max_temp ${P_MAXT}°C — carga pausada"
+        cg_notify "cg-temp" "ChargeGuard" "Carga pausada por temperatura: $(fmt_temp "$T10") °C (limite ${P_MAXT} °C)"
       elif [ $THERMAL -eq 1 ]; then
         _rel=$(( P_MAXT - TEMP_HYST )); [ "$_rel" -lt 1 ] && _rel=1
         if [ "$T10" -le $(( _rel * 10 )) ]; then
@@ -453,14 +454,21 @@ while :; do
   # teto absoluto de temperatura (independente do perfil)
   _hrel=$(( HARD_MAX_TEMP - TEMP_HYST )); [ "$_hrel" -lt 1 ] && _hrel=1
   if [ "$TEMP_OK" = 1 ] && [ "$T10" -ge $(( HARD_MAX_TEMP * 10 )) ]; then
-    [ "$HARD_THERMAL" = 1 ] || { HARD_THERMAL=1; log WARN "temperatura $(fmt_temp "$T10")°C >= teto absoluto ${HARD_MAX_TEMP}°C — pausando"; }
+    if [ "$HARD_THERMAL" = 0 ]; then
+      HARD_THERMAL=1; log WARN "temperatura $(fmt_temp "$T10")°C >= teto absoluto ${HARD_MAX_TEMP}°C — pausando"
+      cg_notify "cg-temp" "ChargeGuard" "Carga pausada: temperatura $(fmt_temp "$T10") °C (teto ${HARD_MAX_TEMP} °C)"
+    fi
   elif [ "$TEMP_OK" = 1 ] && [ "$HARD_THERMAL" = 1 ] && [ "$T10" -le $(( _hrel * 10 )) ]; then
     HARD_THERMAL=0; log INFO "teto absoluto de temperatura liberado"
   fi
   SENSOR_FAIL=0
-  if [ "$PAUSE_ON_TEMP_FAIL" = 1 ] && [ "$P_MAXT" -gt 0 ] && [ "$TEMP_OK" = 0 ] && [ "$TEMP_BAD" -ge 3 ]; then
-    SENSOR_FAIL=1
-    [ "$TEMP_FAIL_LOGGED" = 1 ] || { log ERR "temperatura ilegível por 3 ciclos — pausando (fail-safe)"; TEMP_FAIL_LOGGED=1; }
+  if [ "$P_MAXT" -gt 0 ] && [ "$TEMP_OK" = 0 ] && [ "$TEMP_BAD" -ge 3 ]; then
+    if [ "$PAUSE_ON_TEMP_FAIL" = 1 ]; then
+      SENSOR_FAIL=1
+      [ "$TEMP_FAIL_LOGGED" = 1 ] || { log ERR "temperatura ilegível por 3 ciclos — pausando (fail-safe)"; TEMP_FAIL_LOGGED=1; cg_notify "cg-sensor" "ChargeGuard" "Falha de sensor: temperatura ilegível — carga pausada (fail-safe)"; }
+    else
+      [ "$TEMP_FAIL_LOGGED" = 1 ] || { log WARN "temperatura ilegível por 3 ciclos — proteção térmica indisponível (fail-safe desligado)"; TEMP_FAIL_LOGGED=1; cg_notify "cg-sensor" "ChargeGuard" "Falha de sensor: temperatura ilegível — proteção térmica indisponível"; }
+    fi
   elif [ "$TEMP_OK" = 1 ]; then
     TEMP_FAIL_LOGGED=0
   fi
@@ -470,7 +478,10 @@ while :; do
     if [ $PAUSED_CAP -eq 1 ]; then
       [ "$CAP" -le "$P_RESUME" ] && PAUSED_CAP=0
     else
-      [ "$CAP" -ge "$P_PAUSE" ] && PAUSED_CAP=1
+      if [ "$CAP" -ge "$P_PAUSE" ]; then
+        PAUSED_CAP=1
+        cg_notify "cg-target" "ChargeGuard" "Bateria no alvo: ${CAP}% — carga pausada (alvo ${P_PAUSE}%)"
+      fi
     fi
   elif [ "$P_PAUSE" -gt 100 ]; then
     PAUSED_CAP=0

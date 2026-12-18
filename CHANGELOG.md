@@ -1,5 +1,11 @@
 # ChargeGuard — changelog
 
+## v1.2.0 (versionCode 6)
+- Notificações do sistema (`cmd notification post`): pausa por temperatura, falha de sensor
+  (temperatura ilegível), watchdog reiniciado e bateria no alvo (pausa por capacidade).
+- Nova opção `NOTIFY=1` em Configurações (WebUI/`settings.conf`) para ligar/desligar;
+  `cgctl notify [texto]` envia uma notificação de teste.
+
 ## v1.0.4 (versionCode 5)
 - Corrige o flake do teste do limite nativo (e um risco real fora dos testes): o `trap` de
   TERM/INT/HUP chamava `exit` direto; quando o sinal chegava durante o `wait` do `sleep_tick`,

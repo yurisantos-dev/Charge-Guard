@@ -708,7 +708,7 @@ function exec(cmd){
 }
 function demo(cmd){const n=Math.floor(Date.now()/1000);let o='';
   if(cmd.includes('status.json'))o=JSON.stringify({ts:n,state:'carregando',reason:'',profile:'noite',source:'schedule',override_until:0,cap:64,temp:331,status:'Charging',ma:3650,mv:4120,mw:15038,limit_ma:2440,limit_mode:'potencia',target_w:15,pause_at:80,resume_at:60,sw_ok:1,cur_ok:1,next_time:'05:30',next_profile:'carga_total',acc:0,paused:0,cooling:0,thermal:0,hold:0,wd:1,temp_ok:1,cap_ok:1,status_ok:1,interval:10,p_ma:0,sw_effect:1,cur_effect:1,session_mwh:12345,ready_state:'waiting',ready_at:'07:00',ready_start:'05:10',ready_target:80,native_cap:0,next_ts:Math.floor(Date.now()/1000)+5400,last_event:'pausou',last_event_reason:'capacidade',last_event_ts:Math.floor(Date.now()/1000)-1800,chg_type:'PD',chg_vnow:9000,chg_imax:3000,chg_pmax:27000,ttf_s:2400,ttf_src:'est',health_pct:96,health_full_mah:5000,health_design_mah:5200,health_cycles:120});
-  else if(cmd.includes('cgctl settings'))o='ENABLED=1\nINTERVAL_CHARGING=10\nINTERVAL_IDLE=60\nLOG_LEVEL=INFO\nLOG_MAX_KB=256\nLOG_STATS_MIN=15\nTEMP_HYST=3\nCOOLDOWN_MA=2000\nCUR_MIN_MA=500\nCUR_MAX_MA=12000\nPOWER_TOL_HIGH=105\nPOWER_TOL_LOW=85\nHARD_MAX_TEMP=52\nHARD_MAX_W=60\nHARD_MAX_MA=15000\nTEMP_MULT=1\nPAUSE_ON_TEMP_FAIL=1\nPAUSE_UNPLUG_MAX_S=1800\nHISTORY_SEC=60\nHISTORY_MAX_KB=512\nUSE_NATIVE_THRESHOLD=0\nWD_INTERVAL=30\nCURRENT_NOW_DIV=1000\nVOLTAGE_NOW_DIV=1000\nACC_STANDBY=1\nOOM_PROTECT=1\nDISABLE_PHANTOM_KILLER=1\nRESTORE_ON_EXIT=1\nRELEASE_ON_UNPLUG=1';
+  else if(cmd.includes('cgctl settings'))o='ENABLED=1\nINTERVAL_CHARGING=10\nINTERVAL_IDLE=60\nLOG_LEVEL=INFO\nLOG_MAX_KB=256\nLOG_STATS_MIN=15\nTEMP_HYST=3\nCOOLDOWN_MA=2000\nCUR_MIN_MA=500\nCUR_MAX_MA=12000\nPOWER_TOL_HIGH=105\nPOWER_TOL_LOW=85\nHARD_MAX_TEMP=52\nHARD_MAX_W=60\nHARD_MAX_MA=15000\nTEMP_MULT=1\nPAUSE_ON_TEMP_FAIL=1\nPAUSE_UNPLUG_MAX_S=1800\nHISTORY_SEC=60\nHISTORY_MAX_KB=512\nUSE_NATIVE_THRESHOLD=0\nWD_INTERVAL=30\nCURRENT_NOW_DIV=1000\nVOLTAGE_NOW_DIV=1000\nACC_STANDBY=1\nOOM_PROTECT=1\nNOTIFY=1\nDISABLE_PHANTOM_KILLER=1\nRESTORE_ON_EXIT=1\nRELEASE_ON_UNPLUG=1';
   else if(cmd.includes('cgctl ready'))o='READY_ENABLED=1\nREADY_BY=07:00\nREADY_TARGET=80\nREADY_PROFILE=carga_total\nREADY_DAYS=1-5\nREADY_FROM=18:00\nREADY_MARGIN_MIN=30\nREADY_RATE_MA=2500\nREADY_BATTERY_MAH=5000\nREADY_STATE=waiting\nREADY_AT=07:00\nREADY_START=05:10\nREADY_MIN=80';
   else if(cmd.includes('history.csv')){
     const hm=cmd.match(/tail -n (\d+)/),cnt=Math.max(60,Math.min(1600,(hm?+hm[1]:60)||60));
@@ -1150,7 +1150,8 @@ const SETDEFS=[
  {g:'Automação',k:'RELEASE_ON_UNPLUG',l:'Liberar pausa ao desconectar',t:'bool'},
  {g:'Automação',k:'ACC_STANDBY',l:'Standby com ACC/DJS',t:'bool'},
  {g:'Automação',k:'OOM_PROTECT',l:'Proteção de OOM',t:'bool'},
- {g:'Automação',k:'DISABLE_PHANTOM_KILLER',l:'Desativar Phantom Killer',t:'bool'}
+  {g:'Automação',k:'DISABLE_PHANTOM_KILLER',l:'Desativar Phantom Killer',t:'bool'},
+  {g:'Notificações',k:'NOTIFY',l:'Notificações do sistema (temperatura, sensor, watchdog, alvo)',t:'bool'}
 ];
 let SETV={};
 function drawSettings(){

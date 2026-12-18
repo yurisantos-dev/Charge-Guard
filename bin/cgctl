@@ -33,6 +33,7 @@ ChargeGuard v$CG_VERSION — uso: cgctl <comando>
   daily [N]              resumo diário (CSV)
   history [N]            últimas N amostras do histórico (CSV)
   doctor [--json]        diagnóstico de nós, sensores, config e serviço
+  notify [texto]         envia uma notificação de teste do sistema
   export [destino]       backup .tar.gz de configs, log e status
   import <arquivo>       restaura um backup .tar.gz
   version
@@ -635,6 +636,15 @@ cmd_import() {
   echo "Importado. Verifique com 'cgctl validate'."
 }
 
+cmd_notify() { # [texto]
+  if ! command -v cmd >/dev/null 2>&1; then
+    echo "cmd notification não disponível neste Android"; return 1
+  fi
+  NOTIFY=1
+  cg_notify "cg-teste" "ChargeGuard" "${1:-Notificações do sistema do ChargeGuard funcionando.}"
+  echo "notificação de teste enviada (se o sistema permitir)"
+}
+
 case $1 in
   status|"") cmd_status ;;
   watch) while :; do clear; cmd_status; sleep 2; done ;;
@@ -666,6 +676,7 @@ case $1 in
   daily) shift; cmd_daily "$@" ;;
   history) shift; cmd_history "$@" ;;
   doctor) shift; sh "$CG_MODDIR/bin/cgdoctor" "$@" ;;
+  notify) shift; cmd_notify "$@" ;;
   export) shift; cmd_export "$@" ;;
   import) shift; cmd_import "$@" ;;
   version|-v|--version) echo "ChargeGuard v$CG_VERSION" ;;

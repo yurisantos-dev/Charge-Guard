@@ -42,6 +42,7 @@ Substitui ACC + DJS.
 - 🛡️ Watchdog com autorreinício e fail-safe que restaura a carga normal
 - 🔄 Backup e restauração do Phantom Process Killer ao desinstalar
 - 🔔 Atualização pelo próprio KernelSU/Magisk (via `updateJson`)
+- 📣 Notificações do sistema: pausa por temperatura, falha de sensor, watchdog reiniciado e bateria no alvo
 - 🩺 `cgctl doctor`, histórico/gráficos, resumo diário, export/import `.tar.gz`
 - 📊 WebUI Material You (claro/escuro), sem framework nem CDN
 
@@ -52,7 +53,7 @@ Substitui ACC + DJS.
 
 ## Instalação
 
-1. Instale `chargeguard-v1.0.4.zip` e **reinicie**.
+1. Instale `chargeguard-v1.2.0.zip` e **reinicie**.
 2. Com carregador conectado e bateria < 98 %, descubra os nós:
    ```sh
    su -c "sh /data/adb/modules/chargeguard/bin/cgctl discover"
@@ -62,7 +63,7 @@ Substitui ACC + DJS.
 
 > **Atualizações:** a partir da v1.0.3 o KernelSU/Magisk consulta o `update.json` do repositório e
 > oferece a nova versão sozinho. Quem está na v1.0.2 ou anterior (que não tinha `updateJson`)
-> precisa instalar a versão atual (v1.0.4) uma vez; depois disso os updates aparecem no gerenciador.
+> precisa instalar a versão atual (v1.2.0) uma vez; depois disso os updates aparecem no gerenciador.
 
 ## WebUI
 
@@ -83,6 +84,7 @@ Log (botão **Salvar .txt**) e Nós.
 | `log [N]` / `log export [dir]` | log / salva o log em `.txt` |
 | `start` `stop` `restart` / `restore` | daemon+watchdog / restaura carga |
 | `doctor` / `validate` | diagnóstico / valida configs |
+| `notify [texto]` | envia uma notificação de teste do sistema |
 | `export [destino]` / `import <arquivo>` | backup/restauração `.tar.gz` |
 
 Outros: `settings`, `health`, `history`, `daily`, `ready` (uso da WebUI).
@@ -92,6 +94,7 @@ Outros: `settings`, `health`, `history`, `daily`, `ready` (uso da WebUI).
 Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.conf`,
 `settings.conf`, `nodes.conf` (+ `log/` e `state/`). Perfis padrão: **21:00 → `noite`**
 (80 %/60 %, 15 W) e **05:30 → `carga_total`** (sem teto). Tudo editável pela WebUI ou `cgctl set`.
+`NOTIFY=1` (padrão) liga as notificações do sistema; `cgctl notify` envia uma de teste.
 
 ## Limitações
 
@@ -100,12 +103,14 @@ Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.c
 - Unidades de `current_now`/`voltage_now` assumidas em µA/µV (`CURRENT_NOW_DIV`/`VOLTAGE_NOW_DIV`).
 - O W medido é a **potência na bateria**, não na tomada.
 - Limite nativo (`charge_control_end_threshold`) e "Pronto até" são experimentais/estimativa.
+- Notificações usam `cmd notification post`; algumas ROMs restritivas podem bloquear ou silenciar
+  (teste com `cgctl notify`; ajuste também as notificações do "Shell"/"Android" nas configurações).
 
 ## Testes e build
 
 ```sh
 sh tests/run.sh   # sysfs falso, sem aparelho
-sh build.sh       # gera build/chargeguard-v1.0.4.zip
+sh build.sh       # gera build/chargeguard-v1.2.0.zip
 ```
 
 ## Licença e aviso

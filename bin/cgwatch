@@ -73,6 +73,7 @@ while :; do
         COOL_UNTIL=$(( NOW + 300 )); RESTARTS=0; WIN_START=$NOW
       else
         log WARN "daemon: $WHY — reiniciando (tentativa $RESTARTS)"
+        cg_notify "cg-watchdog" "ChargeGuard" "Watchdog reiniciou o daemon: $WHY (tentativa $RESTARTS)"
         [ -n "$DPID" ] && kill -9 "$DPID" 2>/dev/null
         rm -f "$CG_STATE/cgd.pid"
         cg_spawn sh "$CG_MODDIR/bin/cgd"

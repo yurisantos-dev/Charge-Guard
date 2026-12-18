@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # ChargeGuard — biblioteca comum (carregada por cgd, cgwatch e cgctl)
 
-CG_VERSION="1.0.4"
+CG_VERSION="1.2.0"
 CG_MODDIR=${CG_MODDIR:-/data/adb/modules/chargeguard}
 CG_DATA=${CG_DATA:-/data/adb/chargeguard}
 CG_STATE=$CG_DATA/state
@@ -13,11 +13,11 @@ BATT=$PS/battery
 PATH=$PATH:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/system/bin:/system/xbin
 export PATH
 
-CG_NUMKEYS="ENABLED INTERVAL_CHARGING INTERVAL_IDLE LOG_MAX_KB LOG_STATS_MIN TEMP_HYST COOLDOWN_MA CUR_MIN_MA CUR_MAX_MA POWER_TOL_HIGH POWER_TOL_LOW RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG CURRENT_NOW_DIV VOLTAGE_NOW_DIV ACC_STANDBY WD_INTERVAL SW_ON SW_OFF TEMP_MULT PAUSE_ON_TEMP_FAIL PAUSE_UNPLUG_MAX_S HARD_MAX_TEMP HARD_MAX_W HARD_MAX_MA HISTORY_SEC HISTORY_MAX_KB USE_NATIVE_THRESHOLD"
+CG_NUMKEYS="ENABLED INTERVAL_CHARGING INTERVAL_IDLE LOG_MAX_KB LOG_STATS_MIN TEMP_HYST COOLDOWN_MA CUR_MIN_MA CUR_MAX_MA POWER_TOL_HIGH POWER_TOL_LOW RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG CURRENT_NOW_DIV VOLTAGE_NOW_DIV ACC_STANDBY WD_INTERVAL SW_ON SW_OFF TEMP_MULT PAUSE_ON_TEMP_FAIL PAUSE_UNPLUG_MAX_S HARD_MAX_TEMP HARD_MAX_W HARD_MAX_MA HISTORY_SEC HISTORY_MAX_KB USE_NATIVE_THRESHOLD NOTIFY"
 CG_NODEKEYS="SW_PATH SW_ON SW_OFF CUR_PATH CUR_UNIT TH_PATH TH_DEFAULT"
 CG_ALLKEYS="$CG_NUMKEYS LOG_LEVEL SW_PATH CUR_PATH CUR_UNIT TH_PATH TH_DEFAULT"
 # chaves editáveis pela aba Configurações (não inclui os nós SW_ON/SW_OFF)
-CG_SETKEYS="ENABLED INTERVAL_CHARGING INTERVAL_IDLE LOG_MAX_KB LOG_STATS_MIN TEMP_HYST COOLDOWN_MA CUR_MIN_MA CUR_MAX_MA POWER_TOL_HIGH POWER_TOL_LOW RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG CURRENT_NOW_DIV VOLTAGE_NOW_DIV ACC_STANDBY WD_INTERVAL TEMP_MULT PAUSE_ON_TEMP_FAIL PAUSE_UNPLUG_MAX_S HARD_MAX_TEMP HARD_MAX_W HARD_MAX_MA HISTORY_SEC HISTORY_MAX_KB USE_NATIVE_THRESHOLD LOG_LEVEL"
+CG_SETKEYS="ENABLED INTERVAL_CHARGING INTERVAL_IDLE LOG_MAX_KB LOG_STATS_MIN TEMP_HYST COOLDOWN_MA CUR_MIN_MA CUR_MAX_MA POWER_TOL_HIGH POWER_TOL_LOW RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG CURRENT_NOW_DIV VOLTAGE_NOW_DIV ACC_STANDBY WD_INTERVAL TEMP_MULT PAUSE_ON_TEMP_FAIL PAUSE_UNPLUG_MAX_S HARD_MAX_TEMP HARD_MAX_W HARD_MAX_MA HISTORY_SEC HISTORY_MAX_KB USE_NATIVE_THRESHOLD LOG_LEVEL NOTIFY"
 
 # ---------- utilidades básicas ----------
 cg_now() { date +%s; }
@@ -64,6 +64,25 @@ log_rotate() {
   log INFO "log rotacionado"
 }
 
+# ---------- notificações do sistema ----------
+# cg_notify TAG TITULO TEXTO — melhor esforço; nunca falha o chamador.
+# Usa 'cmd notification post' (Android 10+): primeiro direto (root; aceito no AOSP
+# 10–15) e, se falhar, via su com uid shell 2000 (receita clássica p/ ROMs restritivas).
+cg_notify() { # tag titulo texto
+  [ "${NOTIFY:-1}" = 1 ] || return 0
+  command -v cmd >/dev/null 2>&1 || return 0
+  # apóstrofos são removidos para montar o comando do su com segurança
+  _nn_tag=$(printf '%s' "$1" | tr -d "'")
+  _nn_title=$(printf '%s' "$2" | tr -d "'")
+  _nn_text=$(printf '%s' "$3" | tr -d "'")
+  cmd notification post -S bigtext -t "$_nn_title" "$_nn_tag" "$_nn_text" >/dev/null 2>&1 && return 0
+  if command -v su >/dev/null 2>&1; then
+    su -lp 2000 -c "cmd notification post -S bigtext -t '$_nn_title' '$_nn_tag' '$_nn_text'" >/dev/null 2>&1 && return 0
+  fi
+  log DBG "notificação do sistema falhou ($_nn_tag)"
+  return 0
+}
+
 # ---------- configuração ----------
 cg_defaults() {
   ENABLED=1
@@ -85,6 +104,7 @@ cg_defaults() {
   CURRENT_NOW_DIV=1000   # current_now (µA) -> mA
   VOLTAGE_NOW_DIV=1000   # voltage_now (µV) -> mV
   ACC_STANDBY=1          # fica em standby se o accd/djsd estiver rodando
+  NOTIFY=1               # notificações do sistema (temperatura, falha de sensor, watchdog, alvo)
   WD_INTERVAL=30
   TEMP_MULT=1            # 1 = temp em 0,1 °C; 10 = temp em °C
   PAUSE_ON_TEMP_FAIL=1   # pausa após 3 ciclos com temperatura ilegível
@@ -208,7 +228,7 @@ cg_load_conf() {
   if [ "$POWER_TOL_LOW" -lt 1 ] || [ "$POWER_TOL_HIGH" -le "$POWER_TOL_LOW" ]; then
     POWER_TOL_LOW=85; POWER_TOL_HIGH=105
   fi
-  for _b in ENABLED RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG ACC_STANDBY USE_NATIVE_THRESHOLD; do
+  for _b in ENABLED RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG ACC_STANDBY USE_NATIVE_THRESHOLD NOTIFY; do
     eval "_bv=\$$_b"
     [ "$_bv" = 1 ] || eval "$_b=0"
   done
