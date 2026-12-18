@@ -1,5 +1,18 @@
 # ChargeGuard — changelog
 
+## v1.0.4 (versionCode 5)
+- Corrige o flake do teste do limite nativo (e um risco real fora dos testes): o `trap` de
+  TERM/INT/HUP chamava `exit` direto; quando o sinal chegava durante o `wait` do `sleep_tick`,
+  o `exit` reentrava no cleanup do EXIT e interrompia a restauração do limite nativo
+  (`charge_control_end_threshold`), deixando o nó em 64% depois de parar o daemon. Agora o handler
+  só marca `STOP_REQ` e acorda o `sleep`; o loop sai normalmente e o cleanup roda até o fim.
+- Cleanup restaura os nós antes de logar (e registra "limite nativo restaurado") e remove o pidfile
+  antes de sair.
+- `cgd` não apaga mais `stopped` ao iniciar (evita daemon zumbi ressuscitado após `stop`);
+  `cgwatch` também trata o sinal sem `exit` no trap e não reinicia quando a parada foi pedida.
+- Novo `tests/test-stop.sh` (regressão: parar durante o sleep restaura limite e remove pidfile).
+- Zip do release continua **sem `docs/`** (prints ficam só no README do GitHub).
+
 ## v1.0.3 (versionCode 4)
 - Atualização pelo próprio KernelSU/Magisk: `updateJson` no `module.prop` aponta para o `update.json`
   do repositório; o gerenciador passa a mostrar atualizações automáticas.

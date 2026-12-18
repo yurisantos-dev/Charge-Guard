@@ -1,7 +1,7 @@
 id=chargeguard
 name=ChargeGuard
-version=v1.0.3
-versionCode=4
+version=v1.0.4
+versionCode=5
 author=Yuri
 description=Controle de carga agendado para qualquer Android rooteado (KernelSU, Magisk ou APatch): perfis, limite de potência (W), watchdog, log e WebUI. Nós de carga descobertos automaticamente. Substitui ACC+DJS.
 updateJson=https://raw.githubusercontent.com/yurisantos-dev/Charge-Guard/main/update.json

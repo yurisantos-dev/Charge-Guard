@@ -12,10 +12,12 @@ fi
 echo $$ > "$CG_STATE/cgwatch.pid"
 cg_oom $$
 
-trap 'exit 0' TERM INT HUP
+on_signal() { STOP_REQ=1; [ -n "${_sp:-}" ] && kill "$_sp" 2>/dev/null; return 0; }
+trap on_signal TERM INT HUP
 trap 'rm -f "$CG_STATE/cgwatch.pid"' EXIT
 
 RESTARTS=0
+STOP_REQ=0 _sp=
 WIN_START=$(cg_now)
 COOL_UNTIL=0
 TICK=0
@@ -23,7 +25,7 @@ PREV_W=$(cg_now); PREV_U=$(cg_uptime); SKIP_STALE_UNTIL=0; SUSPEND_LOGGED=0
 log INFO "watchdog iniciado (pid $$)"
 
 while :; do
-  if [ -f "$CG_STATE/stopped" ]; then log INFO "parada solicitada — watchdog encerrando"; exit 0; fi
+  if [ -f "$CG_STATE/stopped" ] || [ "${STOP_REQ:-0}" = 1 ]; then log INFO "parada solicitada — watchdog encerrando"; exit 0; fi
   TICK=$((TICK+1))
   cg_load_conf
   NOW=$(cg_now)

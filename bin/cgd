@@ -10,7 +10,6 @@ if cg_pid_alive "$CG_STATE/cgd.pid" cgd && [ "$_pp" != "$$" ]; then
   echo "cgd já está em execução (pid $_pp)"; exit 0
 fi
 echo $$ > "$CG_STATE/cgd.pid"
-rm -f "$CG_STATE/stopped"   # iniciar o daemon é uma intenção explícita de rodar
 cg_oom $$
 
 # pausa sobrevive a um reinício do daemon dentro do mesmo boot (não desfaz o que já estava aplicado)
@@ -31,6 +30,7 @@ ACC_WARNED=0 NOSW_WARNED=0 NOSCHED_WARNED=0 NOPROF_WARNED=0
 CAP=0 T10=0 STAT='' PLUG=0 CUR_MA=0 VOLT_MV=0 MW=0 MODE=nenhum REASON=''
 STATE_TXT=iniciando SCHED_NEXT_TIME='' SCHED_NEXT_PROFILE='' ACC_RUN=0 WD_OK=0
 CUR_DEFAULT='' CUR_WARNED=0
+STOP_REQ=0 _sp=
 STATUS_INTERVAL=10
 CAP_OK=1 TEMP_OK=1 STAT_OK=1 CAP_LAST=0 T_LAST=0 TEMP_BAD=0 TEMP_WARNED=0 TEMP_FAIL_LOGGED=0
 SENSOR_FAIL=0 PAUSE_SINCE=0 COOL_WARNED=0 MA_WARNED=0 PLUG_WARNED=0
@@ -47,7 +47,7 @@ HEALTH_PCT=0 HEALTH_FULL_MAH=0 HEALTH_DESIGN_MAH=0 HEALTH_CYCLES=0
 P_NAME='' P_PAUSE=101 P_RESUME=0 P_MA=0 P_WATTS=0 P_COOL=0 P_MAXT=0 P_COOL_MA=0
 
 cleanup() {
-  log INFO "encerrando (pid $$)"
+  # restauração primeiro: mesmo que a saída seja interrompida, os nós ficam limpos
   if [ "${RESTORE_ON_EXIT:-1}" = 1 ]; then
     if [ $HELD -eq 1 ]; then
       _rf=0
@@ -61,16 +61,25 @@ cleanup() {
       fi
     fi
     if [ -n "$TH_PATH" ] && [ -n "$TH_APPLIED" ]; then
-      th_restore || log ERR "falha ao restaurar o limite nativo ($TH_PATH)"
+      if th_restore; then
+        log INFO "limite nativo restaurado (${TH_DEFAULT}%)"
+      else
+        log ERR "falha ao restaurar o limite nativo ($TH_PATH)"
+      fi
     fi
   fi
   rm -f "$CG_STATE/cgd.pid"
+  log INFO "encerrando (pid $$)"
 }
-trap 'exit 0' TERM INT HUP
+# O handler de sinal só marca STOP_REQ e acorda o sleep: NÃO chama exit aqui.
+# (exit dentro do trap de sinal, com o loop-top saindo por 'stopped', reentrava
+# o exit durante o cleanup do EXIT e truncava a restauração dos nós.)
+on_signal() { STOP_REQ=1; [ -n "${_sp:-}" ] && kill "$_sp" 2>/dev/null; return 0; }
+trap on_signal TERM INT HUP
 trap ':' USR1
 trap cleanup EXIT
 
-sleep_tick() { sleep "$1" & _sp=$!; wait $_sp 2>/dev/null; kill $_sp 2>/dev/null; return 0; }
+sleep_tick() { [ "${STOP_REQ:-0}" = 1 ] && return 0; sleep "$1" & _sp=$!; wait $_sp 2>/dev/null; kill $_sp 2>/dev/null; return 0; }
 
 write_status() {
   _sw=0; [ -n "$SW_PATH" ] && [ -w "$SW_PATH" ] && _sw=1
@@ -198,6 +207,7 @@ cg_uptime > "$CG_STATE/heartbeat_up"
 # ---------------- laço principal ----------------
 while :; do
   [ -f "$CG_STATE/stopped" ] && exit 0
+  [ "${STOP_REQ:-0}" = 1 ] && exit 0
   TICK=$((TICK+1)); NOW=$(cg_now)
   _dt=$(( NOW - LAST_NOW )); [ "$_dt" -lt 0 ] && _dt=0; [ "$_dt" -gt 600 ] && _dt=0; LAST_NOW=$NOW
   cg_load_conf
