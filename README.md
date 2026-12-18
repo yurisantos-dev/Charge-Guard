@@ -14,6 +14,25 @@ Substitui ACC + DJS.
 > ⚡ Escrito inteiro "no vibes" com IA (DeepSeek Harness). Sem lista de aparelhos: o módulo
 > **descobre e testa** os nós de carga do seu kernel (`cgctl discover`).
 
+## Prints
+
+<table>
+<tr>
+<td><img src="docs/screenshots/status-dark.png" alt="Status (tema escuro)" width="220"></td>
+<td><img src="docs/screenshots/status-light.png" alt="Status (tema claro)" width="220"></td>
+<td><img src="docs/screenshots/profiles-dark.png" alt="Perfis" width="220"></td>
+<td><img src="docs/screenshots/schedule-dark.png" alt="Agenda" width="220"></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/history-dark.png" alt="Histórico" width="220"></td>
+<td><img src="docs/screenshots/log-dark.png" alt="Log" width="220"></td>
+<td><img src="docs/screenshots/settings-dark.png" alt="Configurações" width="220"></td>
+<td><img src="docs/screenshots/insights-dark.png" alt="Resumo" width="220"></td>
+</tr>
+</table>
+
+> Prints do WebUI em modo demonstração (`webroot/index.html?demo`).
+
 ## Funcionalidades
 
 - ⏰ Agenda por horário e dia da semana

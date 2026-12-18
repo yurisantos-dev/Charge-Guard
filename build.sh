@@ -11,6 +11,6 @@ mkdir -p "$OUT"
 rm -f "$ZIP"
 cd "$ROOT"
 zip -r "$ZIP" \
-  META-INF README.md action.sh bin customize.sh defaults lib module.prop \
+  META-INF README.md action.sh bin customize.sh defaults docs lib module.prop \
   service.sh tests uninstall.sh webroot
 echo "OK: $ZIP"
