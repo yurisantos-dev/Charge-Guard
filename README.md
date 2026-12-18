@@ -41,6 +41,7 @@ Substitui ACC + DJS.
 - ⏳ "Pronto até": calcula quando começar para atingir o alvo no horário
 - 🛡️ Watchdog com autorreinício e fail-safe que restaura a carga normal
 - 🔄 Backup e restauração do Phantom Process Killer ao desinstalar
+- 🔔 Atualização pelo próprio KernelSU/Magisk (via `updateJson`)
 - 🩺 `cgctl doctor`, histórico/gráficos, resumo diário, export/import `.tar.gz`
 - 📊 WebUI Material You (claro/escuro), sem framework nem CDN
 
@@ -51,13 +52,17 @@ Substitui ACC + DJS.
 
 ## Instalação
 
-1. Instale `chargeguard-v1.0.2.zip` e **reinicie**.
+1. Instale `chargeguard-v1.0.3.zip` e **reinicie**.
 2. Com carregador conectado e bateria < 98 %, descubra os nós:
    ```sh
    su -c "sh /data/adb/modules/chargeguard/bin/cgctl discover"
    ```
    (ou **WebUI → Mais → Nós → Descobrir nós**).
 3. Abra a **WebUI** ou rode `cgctl status`.
+
+> **Atualizações:** a partir da v1.0.3 o KernelSU/Magisk consulta o `update.json` do repositório e
+> oferece a nova versão sozinho. Quem está na v1.0.2 ou anterior (que não tinha `updateJson`)
+> precisa instalar a v1.0.3 uma vez; depois disso os updates aparecem no gerenciador.
 
 ## WebUI
 
@@ -100,7 +105,7 @@ Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.c
 
 ```sh
 sh tests/run.sh   # sysfs falso, sem aparelho
-sh build.sh       # gera build/chargeguard-v1.0.2.zip
+sh build.sh       # gera build/chargeguard-v1.0.3.zip
 ```
 
 ## Licença e aviso
