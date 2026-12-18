@@ -10,7 +10,8 @@ ZIP="$OUT/chargeguard-$VERSION.zip"
 mkdir -p "$OUT"
 rm -f "$ZIP"
 cd "$ROOT"
+# o zip do módulo não inclui docs/ (os prints ficam só no README do GitHub)
 zip -r "$ZIP" \
-  META-INF README.md action.sh bin customize.sh defaults docs lib module.prop \
+  META-INF README.md action.sh bin customize.sh defaults lib module.prop \
   service.sh tests uninstall.sh webroot
 echo "OK: $ZIP"
