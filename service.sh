@@ -17,9 +17,12 @@ log INFO "boot: iniciando ChargeGuard v$CG_VERSION"
 # restaura qualquer pausa/limite herdado de um desligamento sujo
 sh "$MODDIR/bin/cgctl" restore --quiet
 
-# Phantom Process Killer (opcional, DISABLE_PHANTOM_KILLER em settings.conf)
+# Phantom Process Killer (opcional): guarda o valor original e restaura ao desinstalar/desligar
 if [ "$DISABLE_PHANTOM_KILLER" = 1 ]; then
-  settings put global settings_enable_monitor_phantom_procs false 2>/dev/null
+  if cg_phantom_apply; then log INFO "Phantom Process Killer desativado (valor original guardado)"
+  else log WARN "Phantom Process Killer: não foi possível guardar o valor original — não alterado"; fi
+elif [ -f "$CG_STATE/phantom_orig" ]; then
+  cg_phantom_restore_now && log INFO "Phantom Process Killer restaurado (DISABLE_PHANTOM_KILLER=0)"
 fi
 
 # atalho "cg" no PATH do su (melhor esforço)

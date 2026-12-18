@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # ChargeGuard — biblioteca comum (carregada por cgd, cgwatch e cgctl)
 
-CG_VERSION="1.0.1"
+CG_VERSION="1.0.2"
 CG_MODDIR=${CG_MODDIR:-/data/adb/modules/chargeguard}
 CG_DATA=${CG_DATA:-/data/adb/chargeguard}
 CG_STATE=$CG_DATA/state
@@ -346,6 +346,69 @@ cg_platform() { # qualcomm | mediatek | generic  (CG_PLATFORM sobrepõe)
     *qcom*|*msm*|*sdm*|*sm[0-9]*|*snapdragon*) echo qualcomm ;;
     *) echo generic ;;
   esac
+}
+
+# ---------- Phantom Process Killer: backup/restauração ----------
+PHANTOM_KEY=settings_enable_monitor_phantom_procs
+cg_phantom_sanitize() { # define _PV com valor seguro (ou null)
+  _PV=$1
+  case $_PV in ''|*[!A-Za-z0-9_-]*) _PV=null ;; esac
+}
+cg_phantom_capture() { # salva o valor original uma única vez
+  [ -f "$CG_STATE/phantom_orig" ] && return 0
+  _pv=$(settings get global "$PHANTOM_KEY" 2>/dev/null | tr -d '\r\n')
+  [ -n "$_pv" ] || return 1
+  cg_phantom_sanitize "$_pv"
+  printf '%s\n' "$_PV" > "$CG_STATE/phantom_orig" || return 1
+  return 0
+}
+cg_phantom_apply() { # desativa guardando o valor original
+  cg_phantom_capture || return 1
+  settings put global "$PHANTOM_KEY" false 2>/dev/null
+  return 0
+}
+cg_phantom_restore_now() { # restaura o original agora (usa settings)
+  [ -f "$CG_STATE/phantom_orig" ] || return 0
+  _pv=$(cat "$CG_STATE/phantom_orig" 2>/dev/null | tr -d '\r\n')
+  cg_phantom_sanitize "$_pv"
+  if [ "$_PV" = null ]; then
+    settings delete global "$PHANTOM_KEY" 2>/dev/null || return 1
+  else
+    settings put global "$PHANTOM_KEY" "$_PV" 2>/dev/null || return 1
+  fi
+  rm -f "$CG_STATE/phantom_orig"
+  return 0
+}
+cg_phantom_restore_deferred() { # agenda a restauração para o service stage do boot
+  [ -f "$CG_STATE/phantom_orig" ] || return 0
+  _pv=$(cat "$CG_STATE/phantom_orig" 2>/dev/null | tr -d '\r\n')
+  cg_phantom_sanitize "$_pv"
+  _dir=${CG_SERVICE_DIR:-/data/adb/service.d}
+  mkdir -p "$_dir" 2>/dev/null || return 1
+  _sc=$_dir/chargeguard-phantom-restore.sh
+  {
+    echo '#!/system/bin/sh'
+    echo '# one-shot do ChargeGuard: restaura o Phantom Process Killer e se apaga'
+    echo '_i=0'
+    echo 'while [ "$(getprop sys.boot_completed 2>/dev/null)" != 1 ] && [ $_i -lt 60 ]; do sleep 2; _i=$((_i+1)); done'
+    echo '_i=0'
+    if [ "$_PV" = null ]; then
+      echo "until settings delete global $PHANTOM_KEY 2>/dev/null; do _i=\$((_i+1)); [ \$_i -ge 5 ] && break; sleep 3; done"
+    else
+      echo "until settings put global $PHANTOM_KEY '$_PV' 2>/dev/null; do _i=\$((_i+1)); [ \$_i -ge 5 ] && break; sleep 3; done"
+    fi
+    echo 'rm -f "$0"'
+  } > "$_sc" 2>/dev/null || return 1
+  chmod 0755 "$_sc" 2>/dev/null
+  rm -f "$CG_STATE/phantom_orig"
+  return 0
+}
+cg_phantom_restore() { # restaura agora se o sistema está pronto; senão agenda
+  [ -f "$CG_STATE/phantom_orig" ] || return 0
+  if [ "$(getprop sys.boot_completed 2>/dev/null)" = 1 ] && cg_phantom_restore_now; then
+    return 0
+  fi
+  cg_phantom_restore_deferred
 }
 
 cg_pid_alive() { # arquivo_pid trecho_do_cmdline  (define _pp)

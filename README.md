@@ -21,6 +21,7 @@ Substitui ACC + DJS.
 - 🌡️ Proteção térmica e envelope de segurança (`HARD_MAX_*`)
 - ⏳ "Pronto até": calcula quando começar para atingir o alvo no horário
 - 🛡️ Watchdog com autorreinício e fail-safe que restaura a carga normal
+- 🔄 Backup e restauração do Phantom Process Killer ao desinstalar
 - 🩺 `cgctl doctor`, histórico/gráficos, resumo diário, export/import `.tar.gz`
 - 📊 WebUI Material You (claro/escuro), sem framework nem CDN
 
@@ -31,7 +32,7 @@ Substitui ACC + DJS.
 
 ## Instalação
 
-1. Instale `chargeguard-v1.0.1.zip` e **reinicie**.
+1. Instale `chargeguard-v1.0.2.zip` e **reinicie**.
 2. Com carregador conectado e bateria < 98 %, descubra os nós:
    ```sh
    su -c "sh /data/adb/modules/chargeguard/bin/cgctl discover"
@@ -80,7 +81,7 @@ Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.c
 
 ```sh
 sh tests/run.sh   # sysfs falso, sem aparelho
-sh build.sh       # gera build/chargeguard-v1.0.1.zip
+sh build.sh       # gera build/chargeguard-v1.0.2.zip
 ```
 
 ## Licença e aviso

@@ -5,7 +5,7 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 SH=${SH:-sh}
 FAIL=0
 
-for t in test-core test-settings test-daemon test-safety test-v12 test-v13 test-v14 test-v163 test-mtk test-discover test-cli; do
+for t in test-core test-settings test-daemon test-safety test-v12 test-v13 test-v14 test-v163 test-mtk test-discover test-phantom test-cli; do
   printf '\n=== %s ===\n' "$t"
   SH="$SH" "$SH" "$ROOT/tests/$t.sh" || FAIL=1
 done

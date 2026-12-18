@@ -4,7 +4,7 @@ SKIPUNZIP=0
 API=${API:-$(getprop ro.build.version.sdk)}
 
 ui_print "======================================"
-ui_print "  ChargeGuard v1.0.1"
+ui_print "  ChargeGuard v1.0.2"
 ui_print "  Carga agendada: perfis, W, watchdog"
 ui_print "======================================"
 
