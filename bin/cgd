@@ -35,7 +35,7 @@ STATUS_INTERVAL=10
 CAP_OK=1 TEMP_OK=1 STAT_OK=1 CAP_LAST=0 T_LAST=0 TEMP_BAD=0 TEMP_WARNED=0 TEMP_FAIL_LOGGED=0
 SENSOR_FAIL=0 PAUSE_SINCE=0 COOL_WARNED=0 MA_WARNED=0 PLUG_WARNED=0
 HARD_CLAMPED=0 HARD_LOGGED='' HARD_THERMAL=0
-SW_EFFECT=1 CUR_EFFECT=1 NO_PRESENT_WARNED=0
+SW_EFFECT=1 CUR_EFFECT=1 NO_PRESENT_WARNED=0 SUSP_NOTED=0
 PREV_PLUG=0 LAST_NOW=0 SESSION_MWH=0 LAST_HIST=0
 READY_STATE=off READY_ACTIVE=0 READY_HOLD=0 READY_START='' READY_AT='' READY_MIN=0 READY_TARGET=0
 NATIVE_CAP=0 TH_APPLIED='' TH_APPLIED_PATH=''
@@ -45,6 +45,9 @@ CHG_TYPE='' CHG_VNOW=0 CHG_IMAX=0 CHG_PMAX=0
 TTF_S=0 TTF_SRC=''
 HEALTH_PCT=0 HEALTH_FULL_MAH=0 HEALTH_DESIGN_MAH=0 HEALTH_CYCLES=0
 P_NAME='' P_PAUSE=101 P_RESUME=0 P_MA=0 P_WATTS=0 P_COOL=0 P_MAXT=0 P_COOL_MA=0
+
+# lembra o último aviso de envelope (perfil + valores originais) para não repetir a cada reinício
+HARD_LOGGED=$(rd "$CG_STATE/hard_logged")
 
 cleanup() {
   # restauração primeiro: mesmo que a saída seja interrompida, os nós ficam limpos
@@ -210,6 +213,8 @@ while :; do
   [ "${STOP_REQ:-0}" = 1 ] && exit 0
   TICK=$((TICK+1)); NOW=$(cg_now)
   _dt=$(( NOW - LAST_NOW )); [ "$_dt" -lt 0 ] && _dt=0; [ "$_dt" -gt 600 ] && _dt=0; LAST_NOW=$NOW
+  # fotografia do estado efetivo no início do ciclo (é o que valia quando os sensores foram lidos)
+  _sum_state=$STATE_TXT; _sum_active=$ACTIVE; _sum_lim=${LIM:-0}
   cg_load_conf
   ready_load
   [ -n "$DAY_DATE" ] || daily_load_today
@@ -342,15 +347,26 @@ while :; do
     READY_STATE=inactive; READY_ACTIVE=0; READY_HOLD=0
   fi
   # envelope de segurança: nenhum perfil passa dos tetos globais
-  HARD_CLAMPED=0
-  if [ "$P_WATTS" -gt "$HARD_MAX_W" ]; then P_WATTS=$HARD_MAX_W; HARD_CLAMPED=1; fi
-  if [ "$P_MA" -gt "$HARD_MAX_MA" ]; then P_MA=$HARD_MAX_MA; HARD_CLAMPED=1; fi
-  if [ "$P_MAXT" -gt "$HARD_MAX_TEMP" ]; then P_MAXT=$HARD_MAX_TEMP; HARD_CLAMPED=1; fi
-  if [ "$P_COOL" -gt "$HARD_MAX_TEMP" ]; then P_COOL=$HARD_MAX_TEMP; HARD_CLAMPED=1; fi
+  HARD_CLAMPED=0; _hw=; _hma=; _ht=; _hc=
+  if [ "$P_WATTS" -gt "$HARD_MAX_W" ]; then _hw=$P_WATTS; P_WATTS=$HARD_MAX_W; HARD_CLAMPED=1; fi
+  if [ "$P_MA" -gt "$HARD_MAX_MA" ]; then _hma=$P_MA; P_MA=$HARD_MAX_MA; HARD_CLAMPED=1; fi
+  if [ "$P_MAXT" -gt "$HARD_MAX_TEMP" ]; then _ht=$P_MAXT; P_MAXT=$HARD_MAX_TEMP; HARD_CLAMPED=1; fi
+  if [ "$P_COOL" -gt "$HARD_MAX_TEMP" ]; then _hc=$P_COOL; P_COOL=$HARD_MAX_TEMP; HARD_CLAMPED=1; fi
   if [ "$HARD_CLAMPED" = 1 ]; then
-    [ "$HARD_LOGGED" = "$ACTIVE" ] || { log WARN "perfil '${ACTIVE:-—}' acima do envelope de segurança — limitado a W<=${HARD_MAX_W}, mA<=${HARD_MAX_MA}, max<=${HARD_MAX_TEMP}°C"; HARD_LOGGED=$ACTIVE; }
-  else
-    HARD_LOGGED=
+    # avisa uma vez por perfil + valores originais (não repete a cada reinício do daemon)
+    _hkey="${ACTIVE:-—}|${_hw}|${_hma}|${_ht}|${_hc}"
+    if [ "$HARD_LOGGED" != "$_hkey" ]; then
+      _hl="perfil '${ACTIVE:-—}' acima do envelope de segurança:"
+      [ -n "$_hw" ]  && _hl="$_hl W ${_hw}->${HARD_MAX_W}"
+      [ -n "$_hma" ] && _hl="$_hl mA ${_hma}->${HARD_MAX_MA}"
+      [ -n "$_ht" ]  && _hl="$_hl max ${_ht}->${HARD_MAX_TEMP}°C"
+      [ -n "$_hc" ]  && _hl="$_hl cool ${_hc}->${HARD_MAX_TEMP}°C"
+      log WARN "$_hl (ajuste profiles.conf ou HARD_MAX_*)"
+      HARD_LOGGED=$_hkey
+      printf '%s\n' "$_hkey" > "$CG_STATE/hard_logged" 2>/dev/null
+    fi
+  elif [ -n "$HARD_LOGGED" ]; then
+    HARD_LOGGED=; rm -f "$CG_STATE/hard_logged" 2>/dev/null
   fi
   if [ "$ACTIVE" != "$CUR_PROFILE" ]; then
     log INFO "perfil ativo: ${CUR_PROFILE:-—} -> ${ACTIVE:-—} ($SRC) | pausa ${P_PAUSE}% retoma ${P_RESUME}% ${P_WATTS}W ${P_MA}mA cool ${P_COOL}°C max ${P_MAXT}°C"
@@ -369,7 +385,25 @@ while :; do
   fi
 
   # ---- carregador conectado? ----
-  if cg_plugged; then PLUG=1; UNPLUG=0; UNPLUG_DONE=0; else PLUG=0; UNPLUG=$((UNPLUG+1)); fi
+  if cg_plugged; then
+    PLUG=1; UNPLUG=0; UNPLUG_DONE=0; SUSP_NOTED=0
+  else
+    # Em alguns kernels (ex.: qcom-battery/input_suspend) a própria pausa zera o
+    # 'present'/'online' do USB. Se fomos nós que pausamos (nó SW ainda no valor de
+    # pausa, ou ilegível), não é remoção real do cabo: a pausa sai pela histerese,
+    # agenda/perfil ou 'cgctl resume'. Só conta como remoção se o nó já voltou ao
+    # valor normal (o kernel resetou a pausa) ou se não estamos pausados.
+    _swrb=$(rd "$SW_PATH")
+    if [ $PAUSED -eq 1 ] && [ -n "$SW_PATH" ] && { [ "$_swrb" = "$SW_OFF" ] || [ -z "$_swrb" ]; }; then
+      PLUG=1; UNPLUG=0; UNPLUG_DONE=0
+      if [ "$SUSP_NOTED" -eq 0 ]; then
+        SUSP_NOTED=1
+        log INFO "pausa ativa: 'present' do carregador caiu (o input_suspend zera o nó) — não é remoção do cabo; mantendo pausa"
+      fi
+    else
+      PLUG=0; UNPLUG=$((UNPLUG+1))
+    fi
+  fi
 
   if [ $PLUG -eq 0 ]; then
     if [ "$STAT_OK" = 0 ] && [ "$HAS_PRESENT" = 0 ] && [ "$PLUG_WARNED" = 0 ]; then
@@ -660,9 +694,11 @@ while :; do
   daily_tick
 
   # ---- resumo periódico ----
+  # usa estado/perfil/limite que valiam no início do ciclo (mesmo instante das leituras):
+  # assim não sai "pausado" com a corrente que havia antes de a pausa fazer efeito.
   if [ "$LOG_STATS_MIN" -gt 0 ] && [ $(( NOW - LAST_STATS )) -ge $(( LOG_STATS_MIN * 60 )) ]; then
     LAST_STATS=$NOW
-    log INFO "resumo: perfil=${ACTIVE:-—} estado=$STATE_TXT cap=${CAP}% temp=$(fmt_temp "$T10")°C potência=$(fmt_w "$MW")W corrente=${CUR_MA}mA limite=${LIM}mA"
+    log INFO "resumo: perfil=${_sum_active:-—} estado=$_sum_state cap=${CAP}% temp=$(fmt_temp "$T10")°C potência=$(fmt_w "$MW")W corrente=${CUR_MA}mA limite=${_sum_lim}mA"
   fi
   log DBG "ciclo $TICK: cap=$CAP temp=$T10 status=$STAT mw=$MW lim=$LIM paused=$PAUSED"
 

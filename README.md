@@ -53,7 +53,7 @@ Substitui ACC + DJS.
 
 ## Instalação
 
-1. Instale `chargeguard-v1.2.0.zip` e **reinicie**.
+1. Instale `chargeguard-v1.2.1.zip` e **reinicie**.
 2. Com carregador conectado e bateria < 98 %, descubra os nós:
    ```sh
    su -c "sh /data/adb/modules/chargeguard/bin/cgctl discover"
@@ -63,7 +63,7 @@ Substitui ACC + DJS.
 
 > **Atualizações:** a partir da v1.0.3 o KernelSU/Magisk consulta o `update.json` do repositório e
 > oferece a nova versão sozinho. Quem está na v1.0.2 ou anterior (que não tinha `updateJson`)
-> precisa instalar a versão atual (v1.2.0) uma vez; depois disso os updates aparecem no gerenciador.
+> precisa instalar a versão atual (v1.2.1) uma vez; depois disso os updates aparecem no gerenciador.
 
 ## WebUI
 
@@ -103,6 +103,9 @@ Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.c
 - Unidades de `current_now`/`voltage_now` assumidas em µA/µV (`CURRENT_NOW_DIV`/`VOLTAGE_NOW_DIV`).
 - O W medido é a **potência na bateria**, não na tomada.
 - Limite nativo (`charge_control_end_threshold`) e "Pronto até" são experimentais/estimativa.
+- Em alguns kernels a pausa via `input_suspend` zera `present`/`online` do USB: com a pausa ativa o
+  módulo trata isso como pausa (não como remoção do cabo) — ela sai pela histerese, mudança de
+  perfil/agenda ou `cgctl resume`; com o cabo fora o estado pode mostrar "pausado" até lá.
 - Notificações usam `cmd notification post`; algumas ROMs restritivas podem bloquear ou silenciar
   (teste com `cgctl notify`; ajuste também as notificações do "Shell"/"Android" nas configurações).
 
@@ -110,7 +113,7 @@ Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.c
 
 ```sh
 sh tests/run.sh   # sysfs falso, sem aparelho
-sh build.sh       # gera build/chargeguard-v1.2.0.zip
+sh build.sh       # gera build/chargeguard-v1.2.1.zip
 ```
 
 ## Licença e aviso

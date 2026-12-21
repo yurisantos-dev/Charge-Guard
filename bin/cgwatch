@@ -64,6 +64,24 @@ while :; do
       OK=1; WHY=
       log DBG "heartbeat velho por suspensão — sem reinício (carência até ${SKIP_STALE_UNTIL}s de uptime)"
     fi
+    # Em kernels cujo /proc/uptime conta o tempo suspenso, o aparelho dormindo deixa o
+    # heartbeat "velho" ao acordar (e o sleep do cgd continua depois do resume). Se o
+    # processo está vivo, acorda o daemon com USR1 (interrompe o wait; ele grava o
+    # heartbeat) e reavalia antes de reiniciar — evita reinícios falsos a cada suspensão.
+    if [ $OK -eq 0 ] && [ $STALE -eq 1 ] && [ -n "$DPID" ]; then
+      kill -USR1 "$DPID" 2>/dev/null
+      sleep 2
+      _hb2=$(num "$(rd "$CG_STATE/heartbeat")")
+      if [ "$_hb2" != "$HBW" ]; then
+        OK=1; WHY=; STALE=0
+        log DBG "heartbeat velho há ${AGE}s — daemon respondeu ao USR1 (aparelho suspenso?); sem reinício"
+      fi
+    fi
+    # parada pedida durante o probe/checagem: não reinicia nada
+    if [ $OK -eq 0 ] && { [ -f "$CG_STATE/stopped" ] || [ "${STOP_REQ:-0}" = 1 ]; }; then
+      log INFO "parada solicitada — watchdog encerrando"
+      exit 0
+    fi
 
     if [ $OK -eq 0 ]; then
       if [ $(( NOW - WIN_START )) -gt 600 ]; then RESTARTS=0; WIN_START=$NOW; fi

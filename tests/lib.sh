@@ -164,6 +164,15 @@ wait_value() { # arquivo valor tentativas
   return 1
 }
 
+wait_log() { # padrão [tentativas] — espera o padrão aparecer no log
+  _wl_p=$1; _wl_n=${2:-60}; _wl_i=0
+  while [ "$_wl_i" -lt "$_wl_n" ]; do
+    grep -q -- "$_wl_p" "$D/log/chargeguard.log" 2>/dev/null && return 0
+    sleep 0.25; _wl_i=$((_wl_i+1))
+  done
+  return 1
+}
+
 stop_daemon() {
   touch "$D/state/stopped" 2>/dev/null
   [ -f "$D/state/cgwatch.pid" ] && kill "$(cat "$D/state/cgwatch.pid")" 2>/dev/null

@@ -1,5 +1,27 @@
 # ChargeGuard — changelog
 
+## v1.2.1 (versionCode 7)
+- **Pausa em 80% que não segurava (80% → 100%)**: em alguns kernels (ex.: `qcom-battery/input_suspend`
+  do Xiaomi 13) a própria pausa zera `present`/`online` do USB; o daemon interpretava como
+  "carregador removido", liberava a pausa e a carga voltava (ciclo pausa/libera a cada ~2,3 min).
+  Agora, se a pausa é do próprio daemon (nó `SW_PATH` ainda no valor de pausa, ou ilegível),
+  `present=0` **não** é tratado como remoção: a pausa sai pela histerese (cap ≤ retoma), mudança de
+  perfil/agenda, `cgctl resume`, ou se o nó já tiver voltado ao normal (remoção real). Vale para
+  pausas por capacidade, temperatura, sensor, ready e manual. Com o cabo fora o estado pode mostrar
+  "pausado" até a histerese — é o efeito colateral esperado.
+- **Watchdog não reinicia mais à toa depois de suspensão**: em kernels cujo `/proc/uptime` conta o
+  tempo suspenso, ao acordar o heartbeat parecia velho e o `cgwatch` reiniciava o daemon (982
+  "sem heartbeat" no log; 4 ainda na v1.2.0, enquanto desconectado). Agora, se o processo está vivo,
+  o watchdog manda `USR1` para acordar o daemon e reavalia o heartbeat antes de reiniciar; daemon
+  travado/ausente continua sendo reiniciado (coberto com `SIGSTOP` no teste).
+- **Aviso de envelope**: mostra o valor original e o ajustado (ex.: `W 65->60`) e não repete a cada
+  reinício (fica em `state/hard_logged`, por perfil + valores); é limpo quando o perfil deixa de
+  estourar o envelope. Obs.: o "60W" no log já era o valor limitado — o perfil `dia` pedia >60W.
+- **Resumo periódico** usa o estado/perfil/limite que valiam no início do ciclo (mesmo instante das
+  leituras): não sai mais "estado=pausado ... potência=6,5W" no ciclo em que a pausa foi aplicada.
+- Novos testes: `test-pause-hold.sh`, `test-watchdog.sh`, `test-envelope.sh`; `test-safety.sh`
+  atualizado para o novo comportamento de pausa.
+
 ## v1.2.0 (versionCode 6)
 - Notificações do sistema (`cmd notification post`): pausa por temperatura, falha de sensor
   (temperatura ilegível), watchdog reiniciado e bateria no alvo (pausa por capacidade).
