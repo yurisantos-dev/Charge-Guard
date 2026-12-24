@@ -1,6 +1,6 @@
 # ⚡ ChargeGuard
 
-**Controle de carga para qualquer Android rooteado — 100% vibecodado** 🤙
+**Controle de carga para qualquer Android rooteado
 
 ![Android 10+](https://img.shields.io/badge/Android-10%2B%20(API%2029)-3DDC84?logo=android&logoColor=white)
 ![Root](https://img.shields.io/badge/Root-KernelSU%20%7C%20Magisk%20%7C%20APatch-6366F1)
@@ -11,7 +11,7 @@ Módulo **KernelSU / Magisk / APatch** que controla a carga do aparelho: agenda 
 por porcentagem, limita a potência em **W**, protege contra calor e registra logs + WebUI.
 Substitui ACC + DJS.
 
-> ⚡ Escrito inteiro "no vibes" com IA (DeepSeek Harness). Sem lista de aparelhos: o módulo
+> ⚡ Escrito quase todo com IA (DeepSeek Harness). Sem lista de aparelhos: o módulo
 > **descobre e testa** os nós de carga do seu kernel (`cgctl discover`).
 
 ## Prints
@@ -118,5 +118,4 @@ sh build.sh       # gera build/chargeguard-v1.2.1.zip
 
 ## Licença e aviso
 
-MIT — veja [LICENSE](LICENSE). Este módulo mexe nos nós de carga do kernel: foi escrito "no
-vibes" com IA, tem fail-safes e testes, mas **use por sua conta e risco**. 😅
+MIT — veja [LICENSE](LICENSE). Este módulo mexe nos nós de carga do kernel: foi escrito com IA, tem fail-safes e testes, mas **use por sua conta e risco**.
