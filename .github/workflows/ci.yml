@@ -1,16 +1,32 @@
 name: CI
 
+# Quando roda:
+# - push em qualquer branch, EXCETO quando só mudou documentação (README, CHANGELOG, docs/)
+# - pull requests (mesmo filtro de documentação)
+# - manual (workflow_dispatch)
+# - push de TAG não dispara CI: o release sai de um commit já validado na main; assim não
+#   roda o mesmo commit duas vezes (main + tag).
 on:
   push:
+    branches: ['**']
+    paths-ignore:
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: Testes e análise (sh/dash/mksh + ShellCheck)
+  # Análise estática + build: rápido (~1 min), roda em paralelo com os testes.
+  analise:
+    name: Análise estática e build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -46,12 +62,6 @@ jobs:
             customize.sh service.sh action.sh uninstall.sh build.sh \
             lib/cg-common.sh bin/cgctl bin/cgd bin/cgdoctor bin/cgwatch
 
-      - name: Suíte de testes (dash)
-        run: sh tests/run.sh
-
-      - name: Suíte de testes (mksh)
-        run: SH=mksh sh tests/run.sh
-
       - name: Build do zip
         run: sh build.sh
 
@@ -65,3 +75,24 @@ jobs:
           assert "module.prop" in z.namelist(), "module.prop ausente da raiz do zip"
           print("zip OK:", files[0], len(z.namelist()), "arquivos")
           PY
+
+  # Suíte completa em cada shell, em paralelo (era o que fazia o CI levar ~14 min).
+  testes:
+    name: Testes (${{ matrix.shell }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [dash, mksh]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar mksh
+        if: matrix.shell == 'mksh'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mksh
+
+      - name: Suíte de testes (${{ matrix.shell }})
+        run: SH=${{ matrix.shell }} sh tests/run.sh
