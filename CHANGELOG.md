@@ -1,5 +1,39 @@
 # ChargeGuard — changelog
 
+## v1.3.0 (versionCode 8)
+- **Pausa e histerese sobrevivem a reinício forçado do daemon** (watchdog/`kill -9`): o estado da
+  pausa agora é persistido em `state/pause_state` (latch de capacidade, térmica, sensor, motivo e
+  início) e restaurado no mesmo boot. Antes a leitura era feita num subshell aninhado
+  (`( . status.kv ); num "$PAUSED"`), então `_cg_prev_paused` era sempre 0 e o daemon reiniciado
+  voltava a carregar até o alvo (ex.: pausa em 80% → nova pausa só ao chegar a 80% de novo, ~15 min
+  recarregando). Parada limpa (`cgctl stop`) apaga o arquivo e o próximo start avalia do zero.
+- **Watchdog não reinicia mais ao acordar de suspensão**: em kernels Android o `/proc/uptime` inclui
+  o tempo suspenso, então o teste antigo (`DW > DU + 60`) nunca disparava — daí os 11 reinícios por
+  "sem heartbeat" a cada noite. Agora o `cgwatch` detecta suspensão pelo próprio sono (tempo de
+  parede muito maior que o `WD_INTERVAL` pedido), acorda o daemon com `USR1` e não reinicia; o
+  `USR1` (watchdog e `cg_kick`) renova o heartbeat no trap do `cgd`, então o probe funciona mesmo
+  no meio de um ciclo. Daemon travado de verdade continua sendo reiniciado (espera até 6 s de
+  resposta ao `USR1`).
+- **Agenda no horário (despertar)**: novas opções `SCHED_WAKE` (padrão 1) e `WAKE_LEAD_S` (padrão
+  120 s). Com o carregador conectado (inclusive pausado), o daemon arma um alarme RTC em
+  `/sys/class/rtc/rtc0/wakealarm` para `horário − WAKE_LEAD_S`, segura um wakelock na janela final
+  e dorme em blocos curtos (≤2 s com RTC; 1 s nos últimos 10 s) para trocar o perfil no horário;
+  rearma para o próximo alvo (agenda ou fim de override manual) e limpa alarme/wakelock no
+  stop, sem cabo, desativado ou em standby. Sem `wakealarm`, usa o wakelock na janela como
+  fallback (avisa no log); `SCHED_WAKE=0` desliga. Com `SCHED_WAKE=1` e cabo conectado, o laço
+  acorda no máximo a cada 2 s para reagir ao alarme. De quebra, corrige o cálculo do próximo
+  horário quando o ciclo atravessa a virada do minuto (o `NEXT_TS` ficava até 60 s adiantado).
+- **`[ERR] restauração parcial` agora diz o que falhou**: `cgd` (cleanup) e `cgctl restore` registram,
+  por nó, o valor gravado/lido ou o motivo da falha (nó não gravável, sem `CUR_DEFAULT`, leitura
+  inesperada etc.).
+- **Aviso de envelope**: é legítimo quando o perfil pede mais que `HARD_MAX_W` — o `dia` do seu
+  `profiles.conf` estava com 65 W para teto de 60 W; ajuste o perfil para 60 W (ou o `HARD_MAX_W`).
+  O aviso mostra o valor original (`W 65->60`) e só repete quando o perfil volta a ser ativado.
+- Testes: `test-pause-restore.sh` (pausa/histerese após reinício forçado e parada limpa) e
+  `test-wake.sh` (arma RTC, wakelock na janela, troca no horário, rearma, fallback sem RTC e
+  `SCHED_WAKE=0`) novos; `test-watchdog.sh` ganhou o teste de `watch_suspended` e do `USR1` no
+  `cgd` real.
+
 ## v1.2.1 (versionCode 7)
 - **Pausa em 80% que não segurava (80% → 100%)**: em alguns kernels (ex.: `qcom-battery/input_suspend`
   do Xiaomi 13) a própria pausa zera `present`/`online` do USB; o daemon interpretava como

@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # ChargeGuard — biblioteca comum (carregada por cgd, cgwatch e cgctl)
 
-CG_VERSION="1.2.1"
+CG_VERSION="1.3.0"
 CG_MODDIR=${CG_MODDIR:-/data/adb/modules/chargeguard}
 CG_DATA=${CG_DATA:-/data/adb/chargeguard}
 CG_STATE=$CG_DATA/state
@@ -13,11 +13,11 @@ BATT=$PS/battery
 PATH=$PATH:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/system/bin:/system/xbin
 export PATH
 
-CG_NUMKEYS="ENABLED INTERVAL_CHARGING INTERVAL_IDLE LOG_MAX_KB LOG_STATS_MIN TEMP_HYST COOLDOWN_MA CUR_MIN_MA CUR_MAX_MA POWER_TOL_HIGH POWER_TOL_LOW RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG CURRENT_NOW_DIV VOLTAGE_NOW_DIV ACC_STANDBY WD_INTERVAL SW_ON SW_OFF TEMP_MULT PAUSE_ON_TEMP_FAIL PAUSE_UNPLUG_MAX_S HARD_MAX_TEMP HARD_MAX_W HARD_MAX_MA HISTORY_SEC HISTORY_MAX_KB USE_NATIVE_THRESHOLD NOTIFY"
+CG_NUMKEYS="ENABLED INTERVAL_CHARGING INTERVAL_IDLE LOG_MAX_KB LOG_STATS_MIN TEMP_HYST COOLDOWN_MA CUR_MIN_MA CUR_MAX_MA POWER_TOL_HIGH POWER_TOL_LOW RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG CURRENT_NOW_DIV VOLTAGE_NOW_DIV ACC_STANDBY WD_INTERVAL SW_ON SW_OFF TEMP_MULT PAUSE_ON_TEMP_FAIL PAUSE_UNPLUG_MAX_S HARD_MAX_TEMP HARD_MAX_W HARD_MAX_MA HISTORY_SEC HISTORY_MAX_KB USE_NATIVE_THRESHOLD NOTIFY SCHED_WAKE WAKE_LEAD_S"
 CG_NODEKEYS="SW_PATH SW_ON SW_OFF CUR_PATH CUR_UNIT TH_PATH TH_DEFAULT"
 CG_ALLKEYS="$CG_NUMKEYS LOG_LEVEL SW_PATH CUR_PATH CUR_UNIT TH_PATH TH_DEFAULT"
 # chaves editáveis pela aba Configurações (não inclui os nós SW_ON/SW_OFF)
-CG_SETKEYS="ENABLED INTERVAL_CHARGING INTERVAL_IDLE LOG_MAX_KB LOG_STATS_MIN TEMP_HYST COOLDOWN_MA CUR_MIN_MA CUR_MAX_MA POWER_TOL_HIGH POWER_TOL_LOW RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG CURRENT_NOW_DIV VOLTAGE_NOW_DIV ACC_STANDBY WD_INTERVAL TEMP_MULT PAUSE_ON_TEMP_FAIL PAUSE_UNPLUG_MAX_S HARD_MAX_TEMP HARD_MAX_W HARD_MAX_MA HISTORY_SEC HISTORY_MAX_KB USE_NATIVE_THRESHOLD LOG_LEVEL NOTIFY"
+CG_SETKEYS="ENABLED INTERVAL_CHARGING INTERVAL_IDLE LOG_MAX_KB LOG_STATS_MIN TEMP_HYST COOLDOWN_MA CUR_MIN_MA CUR_MAX_MA POWER_TOL_HIGH POWER_TOL_LOW RESTORE_ON_EXIT DISABLE_PHANTOM_KILLER OOM_PROTECT RELEASE_ON_UNPLUG CURRENT_NOW_DIV VOLTAGE_NOW_DIV ACC_STANDBY WD_INTERVAL TEMP_MULT PAUSE_ON_TEMP_FAIL PAUSE_UNPLUG_MAX_S HARD_MAX_TEMP HARD_MAX_W HARD_MAX_MA HISTORY_SEC HISTORY_MAX_KB USE_NATIVE_THRESHOLD LOG_LEVEL NOTIFY SCHED_WAKE WAKE_LEAD_S"
 
 # ---------- utilidades básicas ----------
 cg_now() { date +%s; }
@@ -105,6 +105,8 @@ cg_defaults() {
   VOLTAGE_NOW_DIV=1000   # voltage_now (µV) -> mV
   ACC_STANDBY=1          # fica em standby se o accd/djsd estiver rodando
   NOTIFY=1               # notificações do sistema (temperatura, falha de sensor, watchdog, alvo)
+  SCHED_WAKE=1           # acorda o aparelho para aplicar a agenda no horário (RTC/wakelock; 0 = desliga)
+  WAKE_LEAD_S=120        # antecedência do despertar/segurar (s); sem wakealarm RTC, aumente (ex.: 1800)
   WD_INTERVAL=30
   TEMP_MULT=1            # 1 = temp em 0,1 °C; 10 = temp em °C
   PAUSE_ON_TEMP_FAIL=1   # pausa após 3 ciclos com temperatura ilegível
@@ -214,6 +216,9 @@ cg_load_conf() {
   [ "$TEMP_MULT" -ge 1 ] || TEMP_MULT=1
   [ "$PAUSE_UNPLUG_MAX_S" -ge 0 ] || PAUSE_UNPLUG_MAX_S=1800
   case $PAUSE_ON_TEMP_FAIL in 0|1) ;; *) PAUSE_ON_TEMP_FAIL=1;; esac
+  case $SCHED_WAKE in 0|1) ;; *) SCHED_WAKE=1;; esac
+  [ "$WAKE_LEAD_S" -ge 5 ] || WAKE_LEAD_S=5
+  [ "$WAKE_LEAD_S" -le 3600 ] || WAKE_LEAD_S=3600
   [ "$CUR_MIN_MA" -ge 100 ] || CUR_MIN_MA=100
   if [ "$CUR_MIN_MA" -gt "$CUR_MAX_MA" ]; then
     _ctmp=$CUR_MIN_MA; CUR_MIN_MA=$CUR_MAX_MA; CUR_MAX_MA=$_ctmp
@@ -738,4 +743,53 @@ val_ready() { # arquivo -> 0 se válido
     esac
   done < "$1"
   [ $_err -eq 0 ]
+}
+
+# ---------- despertar para a agenda (RTC wakealarm + wakelock) ----------
+# Os caminhos podem ser sobrescritos por env (usado nos testes; sem env usa /sys).
+wake_detect() { # define WAKE_MODE=rtc|wakelock|none e WAKE_ALARM/WAKE_LOCK/WAKE_UNLOCK
+  WAKE_ALARM=${CG_RTC_WAKEALARM:-}
+  WAKE_LOCK=${CG_WAKE_LOCK:-}
+  WAKE_UNLOCK=${CG_WAKE_UNLOCK:-}
+  if [ -z "${CG_RTC_WAKEALARM+x}" ]; then
+    for _wa in /sys/class/rtc/rtc0/wakealarm /sys/class/rtc/rtc1/wakealarm /sys/class/rtc/rtc2/wakealarm; do
+      [ -w "$_wa" ] && { WAKE_ALARM=$_wa; break; }
+    done
+  fi
+  if [ -z "${CG_WAKE_LOCK+x}" ] && [ -w /sys/power/wake_lock ] && [ -w /sys/power/wake_unlock ]; then
+    WAKE_LOCK=/sys/power/wake_lock; WAKE_UNLOCK=/sys/power/wake_unlock
+  fi
+  if [ -n "$WAKE_ALARM" ] && [ -w "$WAKE_ALARM" ]; then WAKE_MODE=rtc
+  elif [ -n "$WAKE_LOCK" ] && [ -w "$WAKE_LOCK" ] && [ -n "$WAKE_UNLOCK" ] && [ -w "$WAKE_UNLOCK" ]; then WAKE_MODE=wakelock
+  else WAKE_MODE=none; fi
+  return 0
+}
+wake_alarm_set() { # $1 = epoch absoluto; grava 0 e depois o alarme; confirma que o nó ficou armado
+  [ -n "${WAKE_ALARM:-}" ] && [ -w "$WAKE_ALARM" ] || return 1
+  case "$1" in ''|*[!0-9]*) return 1;; esac
+  [ "$1" -gt 0 ] || return 1
+  { echo 0 > "$WAKE_ALARM"; } 2>/dev/null || return 1
+  { echo "$1" > "$WAKE_ALARM"; } 2>/dev/null || return 1
+  _war=$(rd "$WAKE_ALARM")
+  case "$_war" in ''|*[!0-9]*) return 1;; esac
+  return 0
+}
+wake_alarm_clear() { # desarma o alarme (se houver)
+  [ -n "${WAKE_ALARM:-}" ] && [ -w "$WAKE_ALARM" ] || return 0
+  { echo 0 > "$WAKE_ALARM"; } 2>/dev/null
+  return 0
+}
+wake_lock_on() { # segura o aparelho acordado
+  [ -n "${WAKE_LOCK:-}" ] && [ -w "$WAKE_LOCK" ] || return 1
+  { echo "${CG_WAKE_NAME:-chargeguard_sched}" > "$WAKE_LOCK"; } 2>/dev/null
+}
+wake_lock_off() { # solta o wakelock (idempotente: seguro chamar sem ter segurado)
+  [ -n "${WAKE_UNLOCK:-}" ] && [ -w "$WAKE_UNLOCK" ] || return 1
+  { echo "${CG_WAKE_NAME:-chargeguard_sched}" > "$WAKE_UNLOCK"; } 2>/dev/null
+}
+# watchdog: o sono do próprio cgwatch foi esticado? -> o aparelho suspendeu.
+# O relógio de parede avança na suspensão, mas sleep() usa CLOCK_MONOTONIC (congela).
+# Não serve comparar com /proc/uptime: em kernels Android ele inclui o tempo suspenso (DW≈DU).
+watch_suspended() { # $1 = DW (parede desde o último ciclo) $2 = último sono pedido (WD_INTERVAL)
+  [ "$1" -gt $(( $2 + 60 )) ]
 }

@@ -36,6 +36,7 @@ Substitui ACC + DJS.
 ## Funcionalidades
 
 - ⏰ Agenda por horário e dia da semana
+- 🌅 Despertar para a agenda: alarme RTC (+ wakelock) para trocar de perfil no horário mesmo com o aparelho dormindo
 - 🔋 Pausa/retoma por % (histerese), limite de corrente (mA) ou potência (W) em malha fechada
 - 🌡️ Proteção térmica e envelope de segurança (`HARD_MAX_*`)
 - ⏳ "Pronto até": calcula quando começar para atingir o alvo no horário
@@ -53,7 +54,7 @@ Substitui ACC + DJS.
 
 ## Instalação
 
-1. Instale `chargeguard-v1.2.1.zip` e **reinicie**.
+1. Instale `chargeguard-v1.3.0.zip` e **reinicie**.
 2. Com carregador conectado e bateria < 98 %, descubra os nós:
    ```sh
    su -c "sh /data/adb/modules/chargeguard/bin/cgctl discover"
@@ -63,7 +64,7 @@ Substitui ACC + DJS.
 
 > **Atualizações:** a partir da v1.0.3 o KernelSU/Magisk consulta o `update.json` do repositório e
 > oferece a nova versão sozinho. Quem está na v1.0.2 ou anterior (que não tinha `updateJson`)
-> precisa instalar a versão atual (v1.2.1) uma vez; depois disso os updates aparecem no gerenciador.
+> precisa instalar a versão atual (v1.3.0) uma vez; depois disso os updates aparecem no gerenciador.
 
 ## WebUI
 
@@ -95,6 +96,11 @@ Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.c
 `settings.conf`, `nodes.conf` (+ `log/` e `state/`). Perfis padrão: **21:00 → `noite`**
 (80 %/60 %, 15 W) e **05:30 → `carga_total`** (sem teto). Tudo editável pela WebUI ou `cgctl set`.
 `NOTIFY=1` (padrão) liga as notificações do sistema; `cgctl notify` envia uma de teste.
+`SCHED_WAKE=1` (padrão) faz o daemon acordar o aparelho para aplicar a agenda no horário: com o
+carregador conectado (inclusive pausado) ele arma um alarme RTC em `wakealarm` para
+`horário − WAKE_LEAD_S` (padrão 120 s), segura um wakelock na janela final e dorme em blocos curtos
+até a troca; `0` desliga. Sem `wakealarm` no kernel, usa só o wakelock na janela (best-effort —
+aumente `WAKE_LEAD_S`, ex.: 1800, se o aparelho costuma dormir muito antes do horário).
 
 ## Limitações
 
@@ -106,6 +112,15 @@ Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.c
 - Em alguns kernels a pausa via `input_suspend` zera `present`/`online` do USB: com a pausa ativa o
   módulo trata isso como pausa (não como remoção do cabo) — ela sai pela histerese, mudança de
   perfil/agenda ou `cgctl resume`; com o cabo fora o estado pode mostrar "pausado" até lá.
+- A troca exata da agenda depende do kernel expor `/sys/class/rtc/rtc0/wakealarm` (e de o Android
+  ficar acordado o suficiente depois do alarme). Se não houver, o wakelock cobre a janela final
+  e o log avisa; com o cabo fora, a troca acontece no próximo ciclo após o aparelho acordar.
+- Com `SCHED_WAKE=1` e o carregador conectado, o laço do daemon acorda no máximo a cada 2 s para
+  reagir ao alarme RTC (sem carregador, o `INTERVAL_IDLE` normal continua valendo).
+- Pausa e histerese sobrevivem a um reinício forçado do daemon (watchdog/`kill -9`) no mesmo boot
+  (`state/pause_state`); parada limpa (`cgctl stop`) recomeça do zero. Reinícios por "sem
+  heartbeat" após suspensão não acontecem mais: o watchdog detecta que o aparelho dormiu pelo
+  próprio sono e não reinicia.
 - Notificações usam `cmd notification post`; algumas ROMs restritivas podem bloquear ou silenciar
   (teste com `cgctl notify`; ajuste também as notificações do "Shell"/"Android" nas configurações).
 
@@ -113,7 +128,7 @@ Arquivos em `/data/adb/chargeguard/`: `profiles.conf`, `schedule.conf`, `ready.c
 
 ```sh
 sh tests/run.sh   # sysfs falso, sem aparelho
-sh build.sh       # gera build/chargeguard-v1.2.1.zip
+sh build.sh       # gera build/chargeguard-v1.3.0.zip
 ```
 
 ## Licença e aviso

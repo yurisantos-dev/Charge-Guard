@@ -11,6 +11,8 @@ if cg_pid_alive "$CG_STATE/cgwatch.pid" cgwatch && [ "$_pp" != "$$" ]; then
 fi
 echo $$ > "$CG_STATE/cgwatch.pid"
 cg_oom $$
+# se o daemon anterior morreu à força com um wakelock nosso preso, solta agora
+wake_detect; wake_lock_off 2>/dev/null
 
 on_signal() { STOP_REQ=1; [ -n "${_sp:-}" ] && kill "$_sp" 2>/dev/null; return 0; }
 trap on_signal TERM INT HUP
@@ -21,7 +23,7 @@ STOP_REQ=0 _sp=
 WIN_START=$(cg_now)
 COOL_UNTIL=0
 TICK=0
-PREV_W=$(cg_now); PREV_U=$(cg_uptime); SKIP_STALE_UNTIL=0; SUSPEND_LOGGED=0
+PREV_W=$(cg_now); SLEEP_LAST=0; SUSPEND_LOGGED=0
 log INFO "watchdog iniciado (pid $$)"
 
 while :; do
@@ -30,17 +32,20 @@ while :; do
   cg_load_conf
   NOW=$(cg_now)
   UP=$(cg_uptime)
-  DW=$(( NOW - PREV_W )); DU=$(( UP - PREV_U ))
-  PREV_W=$NOW; PREV_U=$UP
-  # se o relógio de parede andou muito mais que o uptime, o aparelho dormiu:
-  # heartbeat fica velho por suspensão, não por processo travado. Dá carência
-  # de dois ciclos para o daemon voltar a escrever antes de reiniciar.
-  if [ $DW -gt $(( DU + 60 )) ]; then
-    SKIP_STALE_UNTIL=$(( UP + 2 * WD_INTERVAL ))
+  DW=$(( NOW - PREV_W ))
+  PREV_W=$NOW
+  # Suspensão: o sono do próprio watchdog fica muito mais longo em tempo de parede do que
+  # o pedido (sleep usa CLOCK_MONOTONIC, que congela na suspensão; o relógio de parede anda).
+  # Não serve comparar com /proc/uptime: em kernels Android ele inclui o tempo suspenso (DW≈DU).
+  SUSP=0
+  if watch_suspended "$DW" "$SLEEP_LAST"; then
+    SUSP=1
     if [ $SUSPEND_LOGGED -eq 0 ]; then
-      log INFO "sistema suspenso por $(( DW - DU ))s — renovando a carência do heartbeat"
+      log DBG "aparelho suspendeu ~${DW}s durante o sono do watchdog"
       SUSPEND_LOGGED=1
     fi
+  else
+    SUSPEND_LOGGED=0
   fi
 
   if [ "$NOW" -ge "$COOL_UNTIL" ]; then
@@ -60,21 +65,29 @@ while :; do
         cg_oom "$DPID"
       fi
     fi
-    if [ $OK -eq 0 ] && [ $STALE -eq 1 ] && [ $UP -lt $SKIP_STALE_UNTIL ]; then
-      OK=1; WHY=
-      log DBG "heartbeat velho por suspensão — sem reinício (carência até ${SKIP_STALE_UNTIL}s de uptime)"
+    if [ $OK -eq 0 ] && [ $STALE -eq 1 ] && [ "$SUSP" = 1 ]; then
+      # heartbeat velho porque o aparelho dormiu (não porque o daemon travou): acorda o
+      # daemon com USR1 e não reinicia.
+      [ -n "$DPID" ] && kill -USR1 "$DPID" 2>/dev/null
+      OK=1; WHY=; STALE=0
+      log INFO "heartbeat velho (${AGE}s) após o aparelho dormir ~${DW}s — sem reinício"
     fi
-    # Em kernels cujo /proc/uptime conta o tempo suspenso, o aparelho dormindo deixa o
-    # heartbeat "velho" ao acordar (e o sleep do cgd continua depois do resume). Se o
-    # processo está vivo, acorda o daemon com USR1 (interrompe o wait; ele grava o
-    # heartbeat) e reavalia antes de reiniciar — evita reinícios falsos a cada suspensão.
+    # Sem suspensão envolvida, heartbeat velho com processo vivo pode ser daemon travado
+    # ou lento: manda USR1 (o trap do cgd renova o heartbeat) e espera até 6s antes de reiniciar.
     if [ $OK -eq 0 ] && [ $STALE -eq 1 ] && [ -n "$DPID" ]; then
       kill -USR1 "$DPID" 2>/dev/null
-      sleep 2
-      _hb2=$(num "$(rd "$CG_STATE/heartbeat")")
-      if [ "$_hb2" != "$HBW" ]; then
-        OK=1; WHY=; STALE=0
-        log DBG "heartbeat velho há ${AGE}s — daemon respondeu ao USR1 (aparelho suspenso?); sem reinício"
+      _pi=0
+      while [ "$_pi" -lt 6 ]; do
+        [ "${STOP_REQ:-0}" = 1 ] && break
+        sleep 1
+        _hb2=$(num "$(rd "$CG_STATE/heartbeat")")
+        if [ "$_hb2" != "$HBW" ]; then OK=1; WHY=; STALE=0; break; fi
+        _pi=$((_pi+1))
+      done
+      if [ $OK -eq 1 ]; then
+        log DBG "heartbeat velho há ${AGE}s — daemon respondeu ao USR1; sem reinício"
+      else
+        log DBG "daemon não respondeu ao USR1 em 6s (heartbeat continua ${AGE}s velho)"
       fi
     fi
     # parada pedida durante o probe/checagem: não reinicia nada
@@ -100,5 +113,6 @@ while :; do
   fi
 
   [ $((TICK % 20)) -eq 0 ] && log_rotate
+  SLEEP_LAST=$WD_INTERVAL
   sleep "$WD_INTERVAL" & _sp=$!; wait $_sp 2>/dev/null
 done

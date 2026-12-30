@@ -12,12 +12,17 @@ fi
 echo $$ > "$CG_STATE/cgd.pid"
 cg_oom $$
 
-# pausa sobrevive a um reinício do daemon dentro do mesmo boot (não desfaz o que já estava aplicado)
+# pausa/histerese sobrevivem a um reinício forçado do daemon no mesmo boot (kill -9 / watchdog):
+# o cgd grava o estado em state/pause_state e o próximo cgd restaura (antes o subshell
+# aninhado em `_cg_prev_paused=$( ( . status.kv ) ...; num "$PAUSED" )` não passava as
+# variáveis, então a pausa nunca era preservada). Parada limpa (cgctl stop) apaga o
+# arquivo no cleanup — aí recomeça do zero.
 _cg_boot=$(rd /proc/sys/kernel/random/boot_id)
-_cg_prev_paused=0; _cg_prev_reason=
-if [ -f "$CG_STATE/status.kv" ] && [ -n "$_cg_boot" ] && [ "$_cg_boot" = "$(rd "$CG_STATE/boot_id")" ]; then
-  _cg_prev_paused=$( ( . "$CG_STATE/status.kv" ) >/dev/null 2>&1; num "$PAUSED" )
-  _cg_prev_reason=$( ( . "$CG_STATE/status.kv" ) >/dev/null 2>&1; printf '%s' "$REASON" )
+[ -n "$_cg_boot" ] || _cg_boot=$(sed -n 's/^btime //p' /proc/stat 2>/dev/null)
+_cg_prev_paused=0; _cg_prev_reason=; _cg_pcap=0; _cg_pth=0; _cg_phth=0; _cg_psen=0; _cg_psince=0
+if [ -n "$_cg_boot" ] && [ "$_cg_boot" = "$(rd "$CG_STATE/boot_id")" ] && [ -f "$CG_STATE/pause_state" ]; then
+  IFS='|' read -r _cg_pcap _cg_pth _cg_phth _cg_psen _cg_psince _cg_prev_reason < "$CG_STATE/pause_state"
+  _cg_prev_paused=1
 fi
 printf '%s\n' "$_cg_boot" > "$CG_STATE/boot_id"
 
@@ -31,6 +36,7 @@ CAP=0 T10=0 STAT='' PLUG=0 CUR_MA=0 VOLT_MV=0 MW=0 MODE=nenhum REASON=''
 STATE_TXT=iniciando SCHED_NEXT_TIME='' SCHED_NEXT_PROFILE='' ACC_RUN=0 WD_OK=0
 CUR_DEFAULT='' CUR_WARNED=0
 STOP_REQ=0 _sp=
+WAKE_MODE=none WAKE_ALARM= WAKE_LOCK= WAKE_UNLOCK= WAKE_TS=0 WAKE_ARMED_TS=0 WAKE_LOCKED=0 WAKE_WARNED=0
 STATUS_INTERVAL=10
 CAP_OK=1 TEMP_OK=1 STAT_OK=1 CAP_LAST=0 T_LAST=0 TEMP_BAD=0 TEMP_WARNED=0 TEMP_FAIL_LOGGED=0
 SENSOR_FAIL=0 PAUSE_SINCE=0 COOL_WARNED=0 MA_WARNED=0 PLUG_WARNED=0
@@ -53,14 +59,29 @@ cleanup() {
   # restauração primeiro: mesmo que a saída seja interrompida, os nós ficam limpos
   if [ "${RESTORE_ON_EXIT:-1}" = 1 ]; then
     if [ $HELD -eq 1 ]; then
-      _rf=0
-      [ -n "$SW_PATH" ] && { sw_write on || _rf=1; }
-      [ -n "$CUR_PATH" ] && [ -n "$CUR_DEFAULT" ] && { cur_restore --cached-only || _rf=1; }
-      [ -n "$CUR_PATH" ] && [ "$LIM_APPLIED" -gt 0 ] && [ -z "$CUR_DEFAULT" ] && _rf=1
+      _rf=0; _dt=
+      if [ -n "$SW_PATH" ]; then
+        if sw_write on; then
+          _dt="${_dt}SW_PATH=$SW_PATH (gravou $SW_ON, leu '$(rd "$SW_PATH")'); "
+        else
+          _rf=1; _dt="${_dt}SW_PATH=$SW_PATH (FALHA ao gravar $SW_ON, leu '$(rd "$SW_PATH")'); "
+        fi
+      fi
+      if [ -n "$CUR_PATH" ]; then
+        if [ -n "$CUR_DEFAULT" ]; then
+          if cur_restore --cached-only; then
+            _dt="${_dt}CUR_PATH=$CUR_PATH (gravou $CUR_DEFAULT, leu '$(rd "$CUR_PATH")'); "
+          else
+            _rf=1; _dt="${_dt}CUR_PATH=$CUR_PATH (FALHA ao gravar $CUR_DEFAULT, leu '$(rd "$CUR_PATH")'); "
+          fi
+        elif [ "$LIM_APPLIED" -gt 0 ]; then
+          _rf=1; _dt="${_dt}CUR_PATH=$CUR_PATH (FALHA: sem CUR_DEFAULT capturado; limite ${LIM_APPLIED}mA aplicado); "
+        fi
+      fi
       if [ $_rf -eq 0 ]; then
         log INFO "carga normal restaurada"
       else
-        log ERR "restauração parcial — confira os nós"
+        log ERR "restauração parcial — falhou: ${_dt%; } — confira os nós"
       fi
     fi
     if [ -n "$TH_PATH" ] && [ -n "$TH_APPLIED" ]; then
@@ -71,18 +92,87 @@ cleanup() {
       fi
     fi
   fi
+  wake_clear
+  rm -f "$CG_STATE/pause_state"   # parada limpa: o próximo start avalia a pausa do zero
   rm -f "$CG_STATE/cgd.pid"
   log INFO "encerrando (pid $$)"
 }
 # O handler de sinal só marca STOP_REQ e acorda o sleep: NÃO chama exit aqui.
 # (exit dentro do trap de sinal, com o loop-top saindo por 'stopped', reentrava
 # o exit durante o cleanup do EXIT e truncava a restauração dos nós.)
+heartbeat_touch() { echo "$(cg_now)" > "$CG_STATE/heartbeat"; cg_uptime > "$CG_STATE/heartbeat_up"; }
 on_signal() { STOP_REQ=1; [ -n "${_sp:-}" ] && kill "$_sp" 2>/dev/null; return 0; }
 trap on_signal TERM INT HUP
-trap ':' USR1
+# USR1 = "acorda / estou vivo": o watchdog manda USR1 para acordar o daemon e o cg_kick usa
+# para aplicar mudanças na hora. Renova o heartbeat no próprio trap para o watchdog ver
+# resposta mesmo quando o cgd está no meio de um ciclo (não só no início do laço).
+trap heartbeat_touch USR1
 trap cleanup EXIT
 
 sleep_tick() { [ "${STOP_REQ:-0}" = 1 ] && return 0; sleep "$1" & _sp=$!; wait $_sp 2>/dev/null; kill $_sp 2>/dev/null; return 0; }
+
+wake_clear() { # solta o wakelock, desarma o alarme e zera o alvo (sem cabo, desativado, standby...)
+  if [ "${WAKE_LOCKED:-0}" = 1 ]; then wake_lock_off; WAKE_LOCKED=0; fi
+  if [ "${WAKE_ARMED_TS:-0}" -gt 0 ]; then wake_alarm_clear; WAKE_ARMED_TS=0; fi
+  WAKE_TS=0
+}
+wake_sync() { # chamado com carregador conectado/pausado: arma o despertar para o próximo alvo
+  WAKE_TS=0
+  [ "${SCHED_WAKE:-1}" = 1 ] || { wake_clear; return 0; }
+  if [ "$SRC" = manual ]; then
+    _wt=${OVR_UNTIL:-0}; _wlab="fim do perfil manual"
+  else
+    _wt=$NEXT_TS; _wlab="agenda ${SCHED_NEXT_TIME:-}"
+  fi
+  if [ "$_wt" -le "$NOW" ]; then wake_clear; return 0; fi
+  wake_detect
+  if [ "$WAKE_MODE" = none ]; then
+    [ "$WAKE_WARNED" = 1 ] || { WAKE_WARNED=1; log WARN "despertar: sem wakealarm RTC e sem wakelock — a troca de perfil pode atrasar quando o aparelho dormir"; }
+    wake_clear; return 0
+  fi
+  if [ "$WAKE_MODE" = wakelock ] && [ "$WAKE_WARNED" != 1 ]; then
+    WAKE_WARNED=1
+    log WARN "despertar: sem wakealarm RTC — usando wakelock na janela de ${WAKE_LEAD_S}s (pode atrasar se o aparelho dormir antes)"
+  fi
+  WAKE_TS=$_wt; _wrem=$(( _wt - NOW ))
+  if [ "$WAKE_MODE" = rtc ]; then
+    if [ "$_wrem" -gt "$WAKE_LEAD_S" ] && [ "$WAKE_ARMED_TS" != "$_wt" ]; then
+      _warm=$(( _wt - WAKE_LEAD_S )); [ "$_warm" -le "$NOW" ] && _warm=$(( NOW + 1 ))
+      if wake_alarm_set "$_warm"; then
+        WAKE_ARMED_TS=$_wt
+        log INFO "despertar: alarme RTC armado para $_wlab (em ${_wrem}s)"
+      else
+        WAKE_MODE=wakelock
+        log WARN "despertar: não foi possível armar o alarme RTC em $WAKE_ALARM — usando wakelock na janela"
+      fi
+    elif [ "$WAKE_ARMED_TS" -gt 0 ] && [ "$WAKE_ARMED_TS" != "$_wt" ] && [ "$_wrem" -le "$WAKE_LEAD_S" ]; then
+      wake_alarm_clear; WAKE_ARMED_TS=0   # alvo mudou para dentro da janela: o alarme antigo não serve
+    fi
+  fi
+  if [ "$_wrem" -le "$WAKE_LEAD_S" ]; then
+    if [ "$WAKE_LOCKED" != 1 ] && [ -n "$WAKE_LOCK" ] && [ -n "$WAKE_UNLOCK" ]; then
+      if wake_lock_on; then WAKE_LOCKED=1; log INFO "despertar: wakelock ativo até $_wlab (faltam ${_wrem}s)"; fi
+    fi
+  elif [ "$WAKE_LOCKED" = 1 ]; then
+    wake_lock_off; WAKE_LOCKED=0
+  fi
+  return 0
+}
+sched_sleep() { # $1 = intervalo normal; encurta para acordar no alvo (agenda/override)
+  _sint=$1
+  if [ "${SCHED_WAKE:-1}" = 1 ] && [ "${WAKE_TS:-0}" -gt 0 ]; then
+    _srem=$(( WAKE_TS - $(cg_now) ))
+    if [ "$_srem" -le 0 ]; then _sint=1
+    elif [ "$_srem" -lt "$_sint" ]; then _sint=$_srem; fi
+    if [ "$_srem" -le 10 ]; then
+      _sint=1   # últimos segundos: blocos de 1s para trocar no segundo certo
+    elif [ "$WAKE_MODE" = rtc ] && [ "$_sint" -gt 2 ]; then
+      _sint=2   # com RTC: reage em até ~2s ao alarme de despertar
+    fi
+  fi
+  [ "$_sint" -ge 1 ] || _sint=1
+  sleep_tick "$_sint"
+}
 
 write_status() {
   _sw=0; [ -n "$SW_PATH" ] && [ -w "$SW_PATH" ] && _sw=1
@@ -164,7 +254,10 @@ daily_tick() {
 
 resolve_active() {
   SRC=schedule; OVR_UNTIL=0
-  _nm=$(hhmm_to_min "$(date +%H:%M)")
+  # minuto e segundo do mesmo relógio: se o ciclo atravessar a virada do minuto, usar o
+  # NOW do início do ciclo junto com o minuto "novo" errava o NEXT_TS em até 60 s.
+  _dts=$(date '+%H:%M:%S'); _sec=${_dts##*:}; _sec=${_sec#0}
+  _nm=$(hhmm_to_min "${_dts%:*}")
   sched_resolve "$_nm"
   if [ -f "$CG_STATE/override" ]; then
     IFS='|' read -r _op _ou < "$CG_STATE/override"
@@ -183,9 +276,9 @@ resolve_active() {
     fi
   fi
   if [ -n "$SCHED_NEXT_MIN" ]; then
-    NEXT_IN=$(( (SCHED_NEXT_MIN - _nm) * 60 - (NOW % 60) ))
+    NEXT_IN=$(( (SCHED_NEXT_MIN - _nm) * 60 - ${_sec:-0} ))
     [ "$NEXT_IN" -lt 0 ] && NEXT_IN=0
-    NEXT_TS=$(( NOW + NEXT_IN ))
+    NEXT_TS=$(( NOW - (NOW % 60) + ${_sec:-0} + NEXT_IN ))
   else
     NEXT_TS=0
   fi
@@ -198,14 +291,18 @@ log INFO "ChargeGuard v$CG_VERSION iniciado (pid $$) SW=${SW_PATH:-—} CUR=${CU
 cur_load_default
 [ -n "$CUR_DEFAULT" ] && cur_restore --cached-only
 if [ "$_cg_prev_paused" = 1 ] && [ -n "$SW_PATH" ]; then
-  PAUSED=1; HELD=1; PAUSE_SINCE=$(cg_now); PAUSE_REASON=$_cg_prev_reason; LAST_PAUSED=1
+  PAUSED=1; HELD=1; PAUSE_SINCE=${_cg_psince:-0}; [ "$PAUSE_SINCE" -gt 0 ] || PAUSE_SINCE=$(cg_now)
+  PAUSE_REASON=${_cg_prev_reason:-}; LAST_PAUSED=1
+  PAUSED_CAP=${_cg_pcap:-0}; THERMAL=${_cg_pth:-0}; HARD_THERMAL=${_cg_phth:-0}
+  if [ "${_cg_psen:-0}" = 1 ]; then SENSOR_FAIL=1; TEMP_BAD=3; TEMP_FAIL_LOGGED=1; fi
   [ "$(rd "$SW_PATH")" = "$SW_OFF" ] || sw_write off
-  log INFO "pausa preservada após reinício do daemon (motivo: ${_cg_prev_reason:-—})"
+  log INFO "pausa preservada após reinício do daemon (motivo: ${PAUSE_REASON:-—}; histerese=${PAUSED_CAP})"
 else
   sw_write on   # sincroniza: garante que não herdamos uma pausa antiga
 fi
-echo "$(cg_now)" > "$CG_STATE/heartbeat"
-cg_uptime > "$CG_STATE/heartbeat_up"
+# limpa alarme/wakelock que possam ter ficado de um daemon morto à força
+wake_detect; wake_lock_off 2>/dev/null; wake_alarm_clear
+heartbeat_touch
 
 # ---------------- laço principal ----------------
 while :; do
@@ -215,11 +312,11 @@ while :; do
   _dt=$(( NOW - LAST_NOW )); [ "$_dt" -lt 0 ] && _dt=0; [ "$_dt" -gt 600 ] && _dt=0; LAST_NOW=$NOW
   # fotografia do estado efetivo no início do ciclo (é o que valia quando os sensores foram lidos)
   _sum_state=$STATE_TXT; _sum_active=$ACTIVE; _sum_lim=${LIM:-0}
+  WAKE_TS=0
   cg_load_conf
   ready_load
   [ -n "$DAY_DATE" ] || daily_load_today
-  echo "$NOW" > "$CG_STATE/heartbeat"
-  cg_uptime > "$CG_STATE/heartbeat_up"
+  heartbeat_touch
   [ $((TICK % 30)) -eq 0 ] && log_rotate
 
   # supervisão mútua: reinicia o watchdog se sumiu
@@ -239,7 +336,7 @@ while :; do
     NATIVE_CAP=0
     READY_STATE=inactive; READY_HOLD=0; READY_ACTIVE=0
     if [ "$LAST_PAUSED" = 1 ]; then LAST_EVENT=retomou; LAST_EVENT_REASON="desativado"; LAST_EVENT_TS=$NOW; PAUSE_REASON=; LAST_PAUSED=0; fi
-    STATUS_INTERVAL=$INTERVAL_IDLE; STATE_TXT=desativado; REASON=; write_status; sleep_tick "$INTERVAL_IDLE"; continue
+    STATUS_INTERVAL=$INTERVAL_IDLE; STATE_TXT=desativado; REASON=; wake_clear; write_status; sched_sleep "$INTERVAL_IDLE"; continue
   fi
 
   # conflito com ACC/DJS
@@ -255,7 +352,7 @@ while :; do
     NATIVE_CAP=0
     READY_STATE=inactive; READY_HOLD=0; READY_ACTIVE=0
     if [ "$LAST_PAUSED" = 1 ]; then LAST_EVENT=retomou; LAST_EVENT_REASON="standby"; LAST_EVENT_TS=$NOW; PAUSE_REASON=; LAST_PAUSED=0; fi
-    STATUS_INTERVAL=$INTERVAL_IDLE; STATE_TXT=standby_acc; write_status; sleep_tick "$INTERVAL_IDLE"; continue
+    STATUS_INTERVAL=$INTERVAL_IDLE; STATE_TXT=standby_acc; wake_clear; write_status; sched_sleep "$INTERVAL_IDLE"; continue
   fi
   ACC_WARNED=0
 
@@ -404,6 +501,7 @@ while :; do
       PLUG=0; UNPLUG=$((UNPLUG+1))
     fi
   fi
+  if [ $PLUG -eq 1 ]; then wake_sync; else wake_clear; fi
 
   if [ $PLUG -eq 0 ]; then
     if [ "$STAT_OK" = 0 ] && [ "$HAS_PRESENT" = 0 ] && [ "$PLUG_WARNED" = 0 ]; then
@@ -437,7 +535,7 @@ while :; do
     READY_STATE=inactive; READY_HOLD=0; READY_ACTIVE=0
     if [ "$LAST_PAUSED" = 1 ]; then LAST_EVENT=retomou; LAST_EVENT_REASON="desconectado"; LAST_EVENT_TS=$NOW; PAUSE_REASON=; LAST_PAUSED=0; fi
     STATUS_INTERVAL=$INTERVAL_IDLE; STATE_TXT=desconectado; REASON=; MODE=nenhum
-    write_status; sleep_tick "$INTERVAL_IDLE"; continue
+    write_status; sched_sleep "$INTERVAL_IDLE"; continue
   fi
 
   # ---- tempo até cheio ----
@@ -571,6 +669,14 @@ while :; do
     sw_write off   # reforça (o kernel pode resetar ao reconectar)
   fi
 
+  # persiste pausa/histerese para sobreviver a um reinício forçado do daemon (kill -9/watchdog)
+  if [ $PAUSED -eq 1 ]; then
+    printf '%s|%s|%s|%s|%s|%s\n' "$PAUSED_CAP" "$THERMAL" "$HARD_THERMAL" "$SENSOR_FAIL" "$PAUSE_SINCE" "$REASON" > "$CG_STATE/pause_state.tmp" 2>/dev/null \
+      && mv -f "$CG_STATE/pause_state.tmp" "$CG_STATE/pause_state" 2>/dev/null
+  elif [ -f "$CG_STATE/pause_state" ]; then
+    rm -f "$CG_STATE/pause_state"
+  fi
+
   # ---- limite de corrente / potência ----
   LIM=0; MODE=nenhum
   if [ -n "$CUR_PATH" ]; then
@@ -702,5 +808,5 @@ while :; do
   fi
   log DBG "ciclo $TICK: cap=$CAP temp=$T10 status=$STAT mw=$MW lim=$LIM paused=$PAUSED"
 
-  sleep_tick "$INTERVAL_CHARGING"
+  sched_sleep "$INTERVAL_CHARGING"
 done

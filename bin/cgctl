@@ -511,14 +511,36 @@ cmd_health() {
 cmd_restore() {
   rm -f "$CG_STATE/hold"   # fail-safe: restore não deixa pausa manual armada
   cur_load_default
-  _fail=0
-  if [ -n "$SW_PATH" ] && [ -w "$SW_PATH" ]; then sw_write on || _fail=1; fi
-  if [ -n "$CUR_PATH" ] && [ -n "$CUR_DEFAULT" ]; then cur_restore --cached-only || _fail=1; fi
-  if [ -n "$TH_PATH" ]; then th_restore || _fail=1; fi
+  _fail=0; _dt=
+  if [ -n "$SW_PATH" ]; then
+    if [ ! -w "$SW_PATH" ]; then
+      _fail=1; _dt="${_dt}SW_PATH=$SW_PATH (FALHA: nó não gravável); "
+    elif sw_write on; then
+      _dt="${_dt}SW_PATH=$SW_PATH (gravou $SW_ON, leu '$(rd "$SW_PATH")'); "
+    else
+      _fail=1; _dt="${_dt}SW_PATH=$SW_PATH (FALHA ao gravar $SW_ON, leu '$(rd "$SW_PATH")'); "
+    fi
+  fi
+  if [ -n "$CUR_PATH" ]; then
+    if [ -n "$CUR_DEFAULT" ]; then
+      if cur_restore --cached-only; then
+        _dt="${_dt}CUR_PATH=$CUR_PATH (gravou $CUR_DEFAULT, leu '$(rd "$CUR_PATH")'); "
+      else
+        _fail=1; _dt="${_dt}CUR_PATH=$CUR_PATH (FALHA ao gravar $CUR_DEFAULT, leu '$(rd "$CUR_PATH")'); "
+      fi
+    fi
+  fi
+  if [ -n "$TH_PATH" ]; then
+    if th_restore; then
+      _dt="${_dt}TH_PATH=$TH_PATH (gravou ${TH_DEFAULT}%); "
+    else
+      _fail=1; _dt="${_dt}TH_PATH=$TH_PATH (FALHA ao restaurar ${TH_DEFAULT}%); "
+    fi
+  fi
   if [ "$1" = --quiet ]; then
-    [ $_fail -eq 0 ] && log INFO "carga normal restaurada" || log ERR "restauração parcial — confira os nós"
+    [ $_fail -eq 0 ] && log INFO "carga normal restaurada" || log ERR "restauração parcial — falhou: ${_dt%; } — confira os nós"
   else
-    [ $_fail -eq 0 ] && echo "carga normal restaurada" || echo "restauração parcial — confira os nós"
+    [ $_fail -eq 0 ] && echo "carga normal restaurada" || echo "restauração parcial — falhou: ${_dt%; } — confira os nós"
   fi
   return $_fail
 }

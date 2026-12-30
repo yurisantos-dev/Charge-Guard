@@ -60,4 +60,21 @@ kill -9 "$_cur" 2>/dev/null   # garante que o processo parado n찾o fica para tr�
 CG_MODDIR=$CG_ROOT CG_DATA=$D CG_PS=$PS CG_QCOM=$S/qcom "$SH" "$CG_ROOT/bin/cgctl" stop >/dev/null 2>&1
 DPID=
 sleep 1
+
+# 3) o watchdog n찾o confunde suspens찾o com daemon travado: o sono do pr처prio watchdog esticou
+_ws=$(CG_ROOT=$CG_ROOT CG_DATA=$D CG_PS=$PS CG_QCOM=$S/qcom "$SH" -c '. "$CG_ROOT/lib/cg-common.sh"; watch_suspended 300 30 && printf S; watch_suspended 40 30 && printf X || printf N' 2>&1)
+assert_eq "$_ws" "SN" "watch_suspended: 300s de parede p/ sono de 30s = suspens찾o; 40s = normal"
+
+# 4) USR1 no cgd real renova o heartbeat mesmo no meio do sono (cg_kick e probe do watchdog)
+make_data; make_sysfs; write_nodes
+echo 'INTERVAL_CHARGING=30' >> "$D/settings.conf"
+write_profiles 'total|101|0|0|0|0|0'
+write_schedule '00:00|total'
+run_daemon; wait_kv
+_hb1=$(cat "$D/state/heartbeat" 2>/dev/null)
+_cp=$(cat "$D/state/cgd.pid" 2>/dev/null)
+kill -USR1 "$_cp" 2>/dev/null
+_lw=0; while [ "$_lw" -lt 12 ] && [ "$(cat "$D/state/heartbeat" 2>/dev/null)" = "$_hb1" ]; do sleep 0.25; _lw=$((_lw+1)); done
+if [ -n "$_hb1" ] && [ "$(cat "$D/state/heartbeat" 2>/dev/null)" != "$_hb1" ]; then ok "USR1 renova o heartbeat do cgd real durante o sono"; else not_ok "USR1 renova o heartbeat do cgd real durante o sono" "hb=$_hb1"; fi
+stop_daemon
 summary
