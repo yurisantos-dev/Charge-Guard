@@ -13,7 +13,6 @@ if wait_value "$PS/battery/input_suspend" 1 40; then ok "pausa aplicada (cap 85%
 assert_eq "$(kv PAUSED)" 1 "status pausado"
 # bateria cai para 70% (abaixo da pausa 80, acima da retoma 60): continua pausado pela histerese
 echo 70 > "$PS/battery/capacity"
-sleep 4
 assert_eq "$(cat "$PS/battery/input_suspend")" 1 "segue pausado em 70% (histerese)"
 assert_eq "$(kv PAUSED)" 1 "status continua pausado em 70%"
 
@@ -54,3 +53,4 @@ run_daemon; wait_kv; sleep 3
 assert_eq "$(cat "$PS/battery/input_suspend")" 0 "após parada limpa, novo start não herda pausa (70% < 80%)"
 stop_daemon
 summary
+

@@ -35,8 +35,8 @@ ACC_WARNED=0 NOSW_WARNED=0 NOSCHED_WARNED=0 NOPROF_WARNED=0
 CAP=0 T10=0 STAT='' PLUG=0 CUR_MA=0 VOLT_MV=0 MW=0 MODE=nenhum REASON=''
 STATE_TXT=iniciando SCHED_NEXT_TIME='' SCHED_NEXT_PROFILE='' ACC_RUN=0 WD_OK=0
 CUR_DEFAULT='' CUR_WARNED=0
-STOP_REQ=0 _sp=
-WAKE_MODE=none WAKE_ALARM= WAKE_LOCK= WAKE_UNLOCK= WAKE_TS=0 WAKE_ARMED_TS=0 WAKE_LOCKED=0 WAKE_WARNED=0
+STOP_REQ=0 KICK=0 _sp=
+WAKE_MODE=none WAKE_ALARM='' WAKE_LOCK='' WAKE_UNLOCK='' WAKE_TS=0 WAKE_ARMED_TS=0 WAKE_LOCKED=0 WAKE_WARNED=0
 STATUS_INTERVAL=10
 CAP_OK=1 TEMP_OK=1 STAT_OK=1 CAP_LAST=0 T_LAST=0 TEMP_BAD=0 TEMP_WARNED=0 TEMP_FAIL_LOGGED=0
 SENSOR_FAIL=0 PAUSE_SINCE=0 COOL_WARNED=0 MA_WARNED=0 PLUG_WARNED=0
@@ -106,10 +106,21 @@ trap on_signal TERM INT HUP
 # USR1 = "acorda / estou vivo": o watchdog manda USR1 para acordar o daemon e o cg_kick usa
 # para aplicar mudanças na hora. Renova o heartbeat no próprio trap para o watchdog ver
 # resposta mesmo quando o cgd está no meio de um ciclo (não só no início do laço).
-trap heartbeat_touch USR1
+trap 'KICK=1; heartbeat_touch' USR1
 trap cleanup EXIT
 
-sleep_tick() { [ "${STOP_REQ:-0}" = 1 ] && return 0; sleep "$1" & _sp=$!; wait $_sp 2>/dev/null; kill $_sp 2>/dev/null; return 0; }
+sleep_tick() { # dorme $1 s em blocos de 1 s; USR1 (KICK) ou TERM (STOP_REQ) acordam antes
+  _st=0
+  while [ "$_st" -lt "$1" ]; do
+    [ "${STOP_REQ:-0}" = 1 ] && return 0
+    [ "${KICK:-0}" = 1 ] && { KICK=0; return 0; }
+    sleep 1 & _sp=$!
+    wait $_sp 2>/dev/null
+    kill $_sp 2>/dev/null
+    _st=$((_st+1))
+  done
+  return 0
+}
 
 wake_clear() { # solta o wakelock, desarma o alarme e zera o alvo (sem cabo, desativado, standby...)
   if [ "${WAKE_LOCKED:-0}" = 1 ]; then wake_lock_off; WAKE_LOCKED=0; fi
@@ -467,7 +478,10 @@ while :; do
   fi
   if [ "$ACTIVE" != "$CUR_PROFILE" ]; then
     log INFO "perfil ativo: ${CUR_PROFILE:-—} -> ${ACTIVE:-—} ($SRC) | pausa ${P_PAUSE}% retoma ${P_RESUME}% ${P_WATTS}W ${P_MA}mA cool ${P_COOL}°C max ${P_MAXT}°C"
-    CUR_PROFILE=$ACTIVE; PWR_LIM=0; SETTLE=0; DOWN_STREAK=0; LOOP_OFF=0; PAUSED_CAP=0; COOLING=0; LAST_WATTS=$P_WATTS
+    # troca real de perfil zera a histerese; no 1º ciclo (CUR_PROFILE vazio) preserva a
+    # histerese restaurada de um reinício forçado (senão a pausa restaurada era solta)
+    [ -n "$CUR_PROFILE" ] && PAUSED_CAP=0
+    CUR_PROFILE=$ACTIVE; PWR_LIM=0; SETTLE=0; DOWN_STREAK=0; LOOP_OFF=0; COOLING=0; LAST_WATTS=$P_WATTS
   elif [ "$P_WATTS" != "$LAST_WATTS" ]; then
     log INFO "meta de potência alterada: ${LAST_WATTS}W -> ${P_WATTS}W"
     PWR_LIM=0; SETTLE=0; DOWN_STREAK=0; LOOP_OFF=0; LAST_WATTS=$P_WATTS

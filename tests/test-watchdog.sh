@@ -71,6 +71,9 @@ echo 'INTERVAL_CHARGING=30' >> "$D/settings.conf"
 write_profiles 'total|101|0|0|0|0|0'
 write_schedule '00:00|total'
 run_daemon; wait_kv
+# espera o relógio virar: o heartbeat é epoch em segundos; se o trap rodar no mesmo
+# segundo do ciclo 1 o valor não muda e o teste não veria a renovação
+sleep 1.2
 _hb1=$(cat "$D/state/heartbeat" 2>/dev/null)
 _cp=$(cat "$D/state/cgd.pid" 2>/dev/null)
 kill -USR1 "$_cp" 2>/dev/null
